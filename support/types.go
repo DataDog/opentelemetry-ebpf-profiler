@@ -586,7 +586,6 @@ var MetricsTranslation = []metrics.MetricID{
 	0x68: metrics.IDUnwindLuaJITAttempts,
 	0x69: metrics.IDUnwindLuaJITErrNoProcInfo,
 	0x6a: metrics.IDSamplesSkippedProcessTooNew,
-	0x6b: metrics.IDNumSyncsFromPrctl,
 	0x6c: metrics.IDNumPriorityEventDeferred,
 	0x6d: metrics.IDUnwindGoAsmcgocallAttempts,
 	0x6e: metrics.IDUnwindGoAsmcgocallSuccess,
