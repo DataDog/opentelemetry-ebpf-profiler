@@ -369,6 +369,12 @@ enum {
   // number of Node.js thread context walks stopped at an inconsistent V8 object
   metricID_UnwindThreadContextNodeErrInvalid,
 
+  // number of OTEL_CTX header addresses recorded by the prctl monitor
+  metricID_NumOtelCtxEvents,
+
+  // number of times we failed to update otel_ctx_events
+  metricID_OtelCtxEventsErr,
+
   //
   // Metric IDs above are for counters (cumulative values)
   //

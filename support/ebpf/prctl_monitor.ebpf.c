@@ -1,5 +1,5 @@
 // This file contains the code for the tracepoint on prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, ...)
-// to detect when a process names an anonymous memory mapping "OTEL_CTX".
+// to detect when a process names a memory mapping "OTEL_CTX".
 
 #include "bpfdefs.h"
 #include "tracemgmt.h"
@@ -14,9 +14,11 @@
 #define OTEL_CTX_HEADER_SIZE 32
 #define OTEL_CTX_SIGNATURE   (*(u64 *)"OTEL_CTX")
 
-// tracepoint__sys_exit_prctl detects when a process names an anonymous VMA
-// "OTEL_CTX" and triggers a PID resynchronization so the profiler can discover
-// the newly published process context mapping.
+// tracepoint__sys_exit_prctl detects when a process names a mapping "OTEL_CTX",
+// which publishers do to announce publications and updates of their process
+// context. It records the header address in otel_ctx_events, so user space can
+// re-read the context there, and triggers a PID resynchronization so the
+// profiler can discover the newly published process context mapping.
 //
 // We hook syscall exit, not entry, so the resync runs after the kernel has applied
 // the rename; otherwise user space could re-read /proc/<pid>/maps before
@@ -39,8 +41,8 @@ int tracepoint__sys_exit_prctl(void *ctx)
   }
 
 // prctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4,
-//       unsigned long arg5): arg3 and arg4 describe the context mapping, and
-// arg5 points to its name.
+//       unsigned long arg5): for PR_SET_VMA_ANON_NAME, arg3 and arg4 are the
+//       start and length of the mapping, and arg5 points to its name.
 #if defined(__x86_64__)
   u64 option   = regs.di;
   u64 arg2     = regs.si;
@@ -103,6 +105,15 @@ int tracepoint__sys_exit_prctl(void *ctx)
       signature != OTEL_CTX_SIGNATURE) {
       goto exit;
     }
+  }
+
+  // Record the header address in otel_ctx_events so user space can re-read the
+  // context there. Publications from several threads of a process coalesce,
+  // keyed by tgid, and the latest address wins.
+  if (bpf_map_update_elem(&otel_ctx_events, &pid, &addr, BPF_ANY)) {
+    increment_metric(metricID_OtelCtxEventsErr);
+  } else {
+    increment_metric(metricID_NumOtelCtxEvents);
   }
 
   if (report_pid(ctx, ((u64)pid << 32) | tid, RATELIMIT_ACTION_PRIORITY)) {
