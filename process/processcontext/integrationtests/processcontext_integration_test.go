@@ -116,7 +116,8 @@ func Test_ProcessContext(t *testing.T) {
 	}{
 		"glibc_exe": {exeName: "processctx_exe_glibc"},
 		// Wait for a sample before publishing, so the profiler discovers the PID
-		// first and the prctl monitor must trigger a resync to find OTEL_CTX.
+		// first and the context is normally refreshed from the header address
+		// that the prctl monitor records.
 		"glibc_exe_delayed_publish": {
 			exeName:        "processctx_exe_glibc",
 			waitForPublish: true,
