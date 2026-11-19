@@ -245,3 +245,18 @@ func TestGetGoBuildID(t *testing.T) {
 	expectedBuildID := strings.TrimRight(string(out), "\n")
 	assert.Equal(t, expectedBuildID, buildID)
 }
+
+func TestTakeKeepsReaderOpen(t *testing.T) {
+	ef := getPFELF(t, "testdata/go-binary")
+	ref := ef.Take()
+	require.NoError(t, ef.Close())
+
+	var hdr [4]byte
+	_, err := ef.Underlying().ReadAt(hdr[:], 0)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("\x7fELF"), hdr[:])
+
+	require.NoError(t, ref.Close())
+	_, err = ef.Underlying().ReadAt(hdr[:], 0)
+	assert.Error(t, err)
+}

@@ -35,6 +35,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -96,8 +97,8 @@ var (
 
 // File represents an open ELF file
 type File struct {
-	// closer is called internally when resources for this File are to be released
-	closer io.Closer
+	// owned holds the resources released when the last reference is dropped.
+	owned *ownedResources
 
 	// elfReader is the ReadAt implementation used for this File
 	elfReader io.ReaderAt
@@ -218,14 +219,34 @@ func Open(name string) (*File, error) {
 	return newFile(f, f, 0, false)
 }
 
-// Close closes the File.
-func (f *File) Close() (err error) {
-	if f.mmapReader != nil {
-		f.mmapReader.Close()
+// ownedResources reference counts what a File owns, so that Take can keep
+// the reader usable after File.Close.
+type ownedResources struct {
+	refs   atomic.Int32
+	closer io.Closer
+	mmap   *mmap.ReaderAt
+}
+
+// Close drops one reference, releasing the resources with the last one.
+func (o *ownedResources) Close() error {
+	if o.refs.Add(-1) != 0 {
+		return nil
 	}
-	if f.closer != nil {
-		err = f.closer.Close()
-		f.closer = nil
+	if o.mmap != nil {
+		o.mmap.Close()
+	}
+	if o.closer != nil {
+		return o.closer.Close()
+	}
+	return nil
+}
+
+// Close closes the File. Resources referenced via Take stay open until
+// released.
+func (f *File) Close() (err error) {
+	if f.owned != nil {
+		err = f.owned.Close()
+		f.owned = nil
 	}
 	return err
 }
@@ -303,11 +324,12 @@ func newFile(r io.ReaderAt, closer io.Closer,
 	f := &File{
 		elfReader:     r,
 		InsideCore:    loadAddress != 0,
-		closer:        closer,
+		owned:         &ownedResources{closer: closer},
 		debuglinkPath: notYetProcessed,
 		notesError:    errNotProcessed,
 		golangVersion: strNotProcessed,
 	}
+	f.owned.refs.Store(1)
 	success := false
 	defer func() {
 		if !success {
@@ -347,6 +369,7 @@ func newFile(r io.ReaderAt, closer io.Closer,
 	if osFile, ok := r.(*os.File); ok {
 		// Attempt to mmap the file if possible
 		f.mmapReader, _ = mmap.OpenFile(osFile)
+		f.owned.mmap = f.mmapReader
 	}
 
 	f.Progs = make([]Prog, hdr.Phnum)
@@ -479,14 +502,15 @@ func (NoMmapCloser) Close() error {
 	return nil
 }
 
-// Take takes a reference on the backing mmapped data. This allows callers to
-// keep slices returned by Section.Data() and Prog.Data() after File has been
-// GCd. The returned Close() will release the reference on data.
+// Take takes a reference keeping the reader returned by Underlying, and
+// slices returned by Section.Data() and Prog.Data(), valid after File.Close.
+// The returned Close() releases the reference.
 func (f *File) Take() io.Closer {
-	if f.mmapReader != nil {
-		return f.mmapReader.Take()
+	if f.owned == nil {
+		return NoMmapCloser{}
 	}
-	return NoMmapCloser{}
+	f.owned.refs.Add(1)
+	return f.owned
 }
 
 // getReader returns the mmap reader if available, or otherwise the underlying
