@@ -11,6 +11,7 @@ import (
 	"golang.org/x/arch/arm64/arm64asm"
 	"golang.org/x/arch/x86/x86asm"
 
+	"go.opentelemetry.io/ebpf-profiler/asm/amd"
 	"go.opentelemetry.io/ebpf-profiler/asm/arm"
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -33,9 +34,9 @@ func extractMbucketsAddress(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) 
 		return true
 	})
 	if err != nil && !errors.Is(err, pfelf.ErrSectionNotPresent) {
-		return 0, err
+		log.Debugf("failed to visit symbols for mbuckets extraction: %v", err)
 	}
-	if mbucketsSym.Address != 0 {
+	if err == nil && mbucketsSym.Address != 0 {
 		return uint64(mbucketsSym.Address), nil
 	}
 
@@ -135,6 +136,24 @@ func isWritableDataAddr(file *pfelf.File, addr uint64) bool {
 	if addr == 0 {
 		return false
 	}
+	if err := file.LoadSections(); err == nil && len(file.Sections) > 0 {
+		for _, s := range file.Sections {
+			if s.Type == elf.SHT_NOBITS && s.Flags&elf.SHF_WRITE != 0 {
+				if addr >= uint64(s.Addr) && addr < uint64(s.Addr+s.Size) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	for _, p := range file.Progs {
+		if p.Type == elf.PT_GNU_RELRO {
+			if addr >= uint64(p.Vaddr) && addr < uint64(p.Vaddr+p.Memsz) {
+				return false
+			}
+		}
+	}
 	for _, p := range file.Progs {
 		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_W != 0 {
 			if addr >= uint64(p.Vaddr) && addr < uint64(p.Vaddr+p.Memsz) {
@@ -152,11 +171,38 @@ func findMbucketsMatchesARM64(code []byte, basePC uint64) []mbucketsMatch {
 		valid bool
 		addr  uint64
 	}
+
+	// Collect in-function branch targets so register state is cleared at control-flow merge points.
+	branchTargets := make(map[uint64]struct{})
+	endPC := basePC + uint64(len(code))
+	for off := 0; off+4 <= len(code); off += 4 {
+		pc := basePC + uint64(off)
+		inst, err := arm64asm.Decode(code[off : off+4])
+		if err != nil {
+			continue
+		}
+		switch inst.Op {
+		case arm64asm.B, arm64asm.CBZ, arm64asm.CBNZ, arm64asm.TBZ, arm64asm.TBNZ:
+			for _, arg := range inst.Args {
+				if pcrel, ok := arg.(arm64asm.PCRel); ok {
+					target := uint64(int64(pc) + int64(pcrel))
+					if target >= basePC && target < endPC {
+						branchTargets[target] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
 	var regs [31]regState
 	var matches []mbucketsMatch
 
 	for off := 0; off+4 <= len(code); off += 4 {
 		pc := basePC + uint64(off)
+		if _, isTarget := branchTargets[pc]; isTarget {
+			regs = [31]regState{}
+		}
+
 		inst, err := arm64asm.Decode(code[off : off+4])
 		if err != nil {
 			regs = [31]regState{}
@@ -191,12 +237,28 @@ func findMbucketsMatchesARM64(code []byte, basePC uint64) []mbucketsMatch {
 			if r, ok := arm.Xreg2num(inst.Args[0]); ok {
 				regs[r].valid = false
 			}
+		case arm64asm.LDP, arm64asm.LDNP, arm64asm.LDXP, arm64asm.LDAXP:
+			if r, ok := arm.Xreg2num(inst.Args[0]); ok {
+				regs[r].valid = false
+			}
+			if r, ok := arm.Xreg2num(inst.Args[1]); ok {
+				regs[r].valid = false
+			}
 		case arm64asm.BL, arm64asm.BLR, arm64asm.B, arm64asm.BR, arm64asm.RET,
 			arm64asm.CBZ, arm64asm.CBNZ, arm64asm.TBZ, arm64asm.TBNZ:
 			regs = [31]regState{}
 		default:
 			if r, ok := arm.Xreg2num(inst.Args[0]); ok {
 				regs[r].valid = false
+			}
+		}
+
+		// Pre/post-indexed memory operands update the base register.
+		for _, arg := range inst.Args {
+			if mem, ok := arg.(arm64asm.MemImmediate); ok && mem.Mode != arm64asm.AddrOffset {
+				if r, ok := arm.Xreg2num(mem.Base); ok {
+					regs[r].valid = false
+				}
 			}
 		}
 	}
@@ -251,11 +313,15 @@ func findMbucketsMatchesAMD64(code []byte, basePC uint64) []mbucketsMatch {
 	var matches []mbucketsMatch
 
 	for off := 0; off < len(code); {
+		if ok, skip := amd.DecodeSkippable(code[off:]); ok && skip > 0 {
+			off += skip
+			continue
+		}
+
 		pc := basePC + uint64(off)
 		inst, err := x86asm.Decode(code[off:], 64)
-		if err != nil {
-			off++
-			continue
+		if err != nil || inst.Len <= 0 {
+			break
 		}
 
 		if inst.Op == x86asm.MOV {
@@ -263,7 +329,9 @@ func findMbucketsMatchesAMD64(code []byte, basePC uint64) []mbucketsMatch {
 			mem, okMem := inst.Args[1].(x86asm.Mem)
 			if okReg && reg >= x86asm.RAX && reg <= x86asm.R15 &&
 				okMem && mem.Segment == 0 && mem.Base == x86asm.RIP && mem.Index == 0 && mem.Scale == 0 {
-				target := uint64(int64(pc) + int64(inst.Len) + mem.Disp)
+				// x86asm returns 32-bit displacements zero-extended in [0, math.MaxUint32];
+				// sign-extend via int32 before adding to PC.
+				target := uint64(int64(pc) + int64(inst.Len) + int64(int32(mem.Disp)))
 				matches = append(matches, mbucketsMatch{pc: pc, target: target})
 			}
 		}
