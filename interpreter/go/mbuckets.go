@@ -24,6 +24,16 @@ type mbucketsMatch struct {
 	target uint64
 }
 
+// extractMbucketsAddress locates the virtual address of runtime.mbuckets
+// (the head of Go's memory-profile bucket list, read by the eBPF OOM handler).
+//
+// Unstripped binaries expose runtime.mbuckets directly in .symtab. Stripped
+// production binaries (e.g. strip --strip-unneeded or -ldflags=-s) remove
+// .symtab and DWARF, leaving only .gopclntab, which indexes functions but not
+// global data variables. When .symtab is absent or lacks runtime.mbuckets, we
+// fall back to .gopclntab via extractMbucketsFromPclntab and fail closed (0) if
+// extraction is ambiguous, since a wrong address would cause eBPF to walk
+// arbitrary memory.
 func extractMbucketsAddress(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) uint64 {
 	var mbucketsSym libpf.Symbol
 	err := file.VisitSymbols(func(sym libpf.Symbol) bool {
@@ -47,6 +57,18 @@ func extractMbucketsAddress(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) 
 	return extractMbucketsFromPclntab(file, pclntab)
 }
 
+// extractMbucketsFromPclntab recovers runtime.mbuckets from stripped binaries
+// by locating runtime functions known to perform a 64-bit atomic pointer load
+// of mbuckets (`head := (*bucket)(mbuckets.Load())` in src/runtime/mprof.go),
+// decoding their machine code to resolve the PC-relative target address, and
+// verifying the target lies in writable BSS (SHT_NOBITS | SHF_WRITE, or
+// writable PT_LOAD outside PT_GNU_RELRO on sectionless ELFs).
+//
+// On arm64 this looks for ADRP + optional ADD + 64-bit LDAR Xt; on amd64 it
+// looks for 64-bit MOV R64, [RIP+disp]. Across Go 1.22-1.27 each candidate
+// function performs only one such load; if multiple distinct addresses match,
+// pclntab line info is used to narrow to atomic/types.go or mprof.go, and any
+// remaining ambiguity fails closed by returning 0.
 func extractMbucketsFromPclntab(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) uint64 {
 	// Candidate runtime functions that perform a 64-bit load of runtime.mbuckets:
 	// - runtime.memProfileInternal: Go >= 1.23 (when MemProfile/pprof is linked)
