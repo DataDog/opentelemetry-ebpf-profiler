@@ -1,0 +1,12 @@
+== tree p2052, mode overwrite | copies: inode a=6293432 b=6293437, identical content: yes
+t+0s  started A (pid 456042), burnA functions
+t+12s started B (pid 456464), burnA functions
+t+24s killed A
+t+27s cp /bin/true over a/burner, now 68048 bytes, same inode 6293432
+t+27s B switched to burnB functions (never symbolized before)
+t+47s profiler alive
+reports:
+  14:15:01 report: burnA functions 0, burnB functions 0
+  14:15:04 report: burnA functions 0, burnB functions 0
+  14:15:05 report: burnA functions 0, burnB functions 0
+  14:15:07 report: burnA functions 0, burnB functions 0

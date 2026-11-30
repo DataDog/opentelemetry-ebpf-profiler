@@ -1,0 +1,11 @@
+== tree p2052, mode control | copies: inode a=6293432 b=6293437, identical content: yes
+t+0s  started A (pid 458319), burnA functions
+t+12s started B (pid 458734), burnA functions
+t+24s killed A
+t+27s B switched to burnB functions (never symbolized before)
+t+47s profiler alive
+reports:
+  14:16:01 report: burnA functions 0, burnB functions 16
+  14:16:03 report: burnA functions 0, burnB functions 16
+  14:16:05 report: burnA functions 0, burnB functions 21
+  14:16:06 report: burnA functions 0, burnB functions 19

@@ -1,0 +1,25 @@
+== tree main, mode overwrite | copies: inode a=6293432 b=6293437, identical content: yes
+t+0s  started A (pid 453709), burnA functions
+t+12s started B (pid 454157), burnA functions
+t+24s killed A
+t+27s cp /bin/true over a/burner, now 68048 bytes, same inode 6293432
+t+27s B switched to burnB functions (never symbolized before)
+t+47s profiler DEAD, exit 2
+reports:
+  14:13:43 report: burnA functions 33, burnB functions 0
+  14:13:45 report: burnA functions 31, burnB functions 0
+  14:13:47 report: burnA functions 23, burnB functions 0
+  14:13:49 report: burnA functions 25, burnB functions 0
+  [signal SIGBUS: bus error code=0x2 addr=0xe8f5c015c690 pc=0x3f32d0]
+    runtime.throw (panic.go:1243)
+    runtime.sigpanic (signal_unix.go:928)
+    go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).getFuncMapEntry (elfgopclntab.go:547)
+    go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize.func1 (elfgopclntab.go:629)
+    sort.Search (search.go:65)
+    go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize (elfgopclntab.go:628)
+    go.opentelemetry.io/ebpf-profiler/interpreter/go.(*goInstance).Symbolize (symbolize.go:47)
+    go.opentelemetry.io/ebpf-profiler/processmanager.(*ProcessManager).symbolizeFrame (manager.go:237)
+    go.opentelemetry.io/ebpf-profiler/processmanager.(*ProcessManager).convertFrame (manager.go:301)
+    go.opentelemetry.io/ebpf-profiler/processmanager.(*ProcessManager).HandleTrace (manager.go:409)
+    go.opentelemetry.io/ebpf-profiler/tracer.(*Tracer).HandleTrace (tracer.go:1619)
+    go.opentelemetry.io/ebpf-profiler/collector.(*profilesReceiver).startProfiler.func1 (receiver_linux.go:211)

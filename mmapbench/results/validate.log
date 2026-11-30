@@ -1,0 +1,85 @@
+env: kernel 6.8.0-117-generic, page size 4096, lru_gen 0x0001, swap devices 0, overcommit_memory 0, memlock 8192
+
+T1 page cached by cgroup A, then mapped and read by cgroup B: B is not charged, only RssFile grows
+  A file 256M | B memory.current 0M, 0M after mmap+touch, 0M after pread | B process RssFile 257M | file_mapped A 256M, B 0M
+  PASS: A is charged for the page cache
+  PASS: B not charged when mapping (delta < 4 MiB)
+  PASS: B not charged when reading (delta < 4 MiB)
+  PASS: B process RssFile includes the 256 MiB
+  PASS: file_mapped is accounted to the page owner (A)
+
+T2 first touch by B stays charged to B after B exits, and A using the pages does not move it
+  B file 256M after B exited | while A maps and touches it: B file 256M, A file 0M, A process RssFile 257M
+  PASS: B still charged after its process exited
+  PASS: A's use does not move the charge
+
+T3 reclaim in B ignores references from cgroup A
+   B reads x (older) then y (newer). x is kept hot by a process in A, y is never used again.
+   B is shrunk from 256 to 160 MiB. If A's references counted, y would go. If ignored, x goes.
+  B file 106M | y resident 83% | A file 0M before, 128M after (x refaulted by A)
+  PASS: B shrank to its limit
+  FAIL: y (cold but newer) kept
+  PASS: x (hot in A but older) evicted from B, refaulted and recharged to A
+T3b control: same, but the process keeping x hot runs inside B
+  y resident 24% | x resident 100%
+  PASS: control: own references count, y evicted instead of x
+
+T4 mmap of a cold file 4x the cgroup limit, touched in a loop for 10 s: no OOM; anon contrast
+  mmap: exit 0, loop: 5 passes, max RssFile 63 MiB, majflt 327680, memory.peak 64M, oom_kill 0
+  PASS: mmap 4x limit: exits normally, no OOM kill
+  PASS: mmap 4x limit: RssFile bounded by the limit
+  pread: exit 0, oom_kill 0
+  PASS: pread 4x limit: no OOM kill
+  anon 128 MiB: exit 137, oom_kill 1
+  PASS: anon 2x limit: OOM killed
+
+T5 OOM victim selection in a multi-process cgroup B (256 MiB): P holds a 512 MiB file charged to A,
+   Q allocates anon until the limit
+  P via map: RssFile 513M, oom_score 688, B usage 1M | Q exit 137 after 'anon 224' | oom_kill 2 | P alive: no
+  PASS: mmap: P killed first although it costs B nothing, then Q
+  P via read: RssFile 1M, oom_score 666, B usage 0M | Q exit 137 after 'anon 224' | oom_kill 1 | P alive: yes
+  PASS: pread: only Q killed
+
+T6 reclaim of the page owner (A) unmaps the pages from the profiler process in B
+  P RssFile 513M before, 1M after memory.reclaim on A | A file 0M
+  PASS: the profiler mapping does not protect the pages
+
+T7 pages first touched by B, then mlocked by a process in A: unevictable but charged to B
+  first touch via read, mlocked by A: B unevictable 128M | anon 128 MiB in B: exit 137, oom_kill 1
+  PASS: first touch via read: B OOMs on its own 128 MiB of unevictable file pages
+  first touch via map, mlocked by A: B unevictable 128M | anon 128 MiB in B: exit 137, oom_kill 1
+  PASS: first touch via map: B OOMs on its own 128 MiB of unevictable file pages
+  control (B reads, no mlock): B unevictable 0M | anon 128 MiB in B: exit 0, oom_kill 0
+  PASS: control: file pages reclaimed, no OOM
+
+T8 page tables of a 256 MiB mapping are charged to the cgroup
+  pagetables KiB: base 40, after touch +524, after MADV_DONTNEED +524, after munmap +8 (mapping 256 MiB)
+  PASS: about 0.2% of the touched mapping (400 to 700 KiB)
+  PASS: kept after MADV_DONTNEED
+  PASS: freed by munmap
+
+T9 holes in a tmpfs file: read() allocates nothing, a mmap read fault allocates and keeps the page
+  shmem KiB: base 0, after read() +0, after mmap touch +32768, after munmap +32768, after unlink +0 (file 32 MiB, all holes)
+  PASS: read() over holes charges nothing
+  PASS: mmap read faults charge 32 MiB of shmem
+  PASS: the pages stay after munmap
+  PASS: freed only by deleting the file
+
+T10 overcommit accounting of a 1 GiB file mapping
+  Committed_AS MiB: shared read-only map +0, private writable map +1024 (file 1024 MiB)
+  PASS: shared read-only mapping not commit-charged
+  PASS: private writable mapping commit-charged
+
+T11 address-space limit: a 1 GiB file mapping makes the Go runtime run out of memory
+  Go baseline VmSize 1198M, ulimit -v 2478M
+  without mapping: exit 0: allocated 512 MiB, VmSize 1712 MiB
+  with mapping:    exit 2: mapped 1024 MiB, VmSize 2222 MiB / runtime: out of memory: cannot allocate 16777216-byte block (255426560 in use)
+  PASS: 512 MiB heap fits without the mapping
+  PASS: with the mapping the Go runtime dies out of memory
+
+T12 memory.min protects pages from reclaim (proactive reclaim of the parent)
+  protected A file 256M -> 256M | unprotected C file 256M -> 0M
+  PASS: protected pages kept
+  PASS: unprotected pages reclaimed
+
+RESULT: 33 passed, 1 failed

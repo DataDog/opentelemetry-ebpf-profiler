@@ -1,0 +1,45 @@
+S1 truncation of the mapped file, like 'cp new old' after the process exited
+  main   release-every=1 same-pcs  exit   2 | [signal SIGBUS: bus error code=0x2 addr=0xe8760b6d0ba0 pc=0x231550]
+        runtime.throw (panic.go:1243)
+        runtime.sigpanic (signal_unix.go:928)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).getFuncMapEntry (elfgopclntab.go:547)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize.func1 (elfgopclntab.go:629)
+        sort.Search (search.go:65)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize (elfgopclntab.go:628)
+  main   release-every=0 same-pcs  exit   2 | [signal SIGBUS: bus error code=0x2 addr=0xe4b1976d0ba0 pc=0x231550]
+        runtime.throw (panic.go:1243)
+        runtime.sigpanic (signal_unix.go:928)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).getFuncMapEntry (elfgopclntab.go:547)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize.func1 (elfgopclntab.go:629)
+        sort.Search (search.go:65)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize (elfgopclntab.go:628)
+  p2052  release-every=1 same-pcs  exit   0 | phase 2: 2000 PCs, 1967 failed, e.g. github.com/theupdateframework/notary/client/changelist.TUFDelegation.ToNewRole
+  p2052  release-every=0 same-pcs  exit   0 | phase 2: 2000 PCs, 1967 failed, e.g. github.com/theupdateframework/notary/client/changelist.TUFDelegation.ToNewRole
+  pread  release-every=1 same-pcs  exit   0 | phase 2: 2000 PCs, 2000 failed, e.g. 
+  pread  release-every=0 same-pcs  exit   0 | phase 2: 2000 PCs, 1995 failed, e.g. github.com/theupdateframework/notary/tuf.Repo.TargetMeta
+
+S2 I/O errors: binary served over FUSE, reads fail with EIO after phase 1
+ a) per-trace MADV_DONTNEED (production), page cache evicted
+  main   release-every=1 same-pcs  exit   2 | [signal SIGBUS: bus error code=0x2 addr=0xe350274f1ba0 pc=0x231550]
+        runtime.throw (panic.go:1243)
+        runtime.sigpanic (signal_unix.go:928)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).getFuncMapEntry (elfgopclntab.go:547)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize.func1 (elfgopclntab.go:629)
+        sort.Search (search.go:65)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize (elfgopclntab.go:628)
+  p2052  release-every=1 same-pcs  exit   0 | phase 2: 2000 PCs, 1967 failed, e.g. github.com/theupdateframework/notary/client/changelist.TUFDelegation.ToNewRole
+  pread  release-every=1 same-pcs  exit   0 | phase 2: 2000 PCs, 2000 failed, e.g. 
+ b) no MADV_DONTNEED, page cache evicted, same PCs
+  main   release-every=0 same-pcs  exit   0 | phase 2: 2000 PCs, 0 failed, e.g. k8s.io/api/networking/v1alpha1.(*ServiceCIDRStatus).Unmarshal
+ c) no MADV_DONTNEED, same PCs, reclaim of the cgroup owning the pages
+  main   release-every=0 same-pcs  exit   2 | [signal SIGBUS: bus error code=0x2 addr=0xefc0df4f1ba0 pc=0x231550]
+        runtime.throw (panic.go:1243)
+        runtime.sigpanic (signal_unix.go:928)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).getFuncMapEntry (elfgopclntab.go:547)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize.func1 (elfgopclntab.go:629)
+        sort.Search (search.go:65)
+        go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo.(*Gopclntab).Symbolize (elfgopclntab.go:628)
+  p2052  release-every=0 same-pcs  exit   0 | phase 2: 2000 PCs, 1967 failed, e.g. github.com/theupdateframework/notary/client/changelist.TUFDelegation.ToNewRole
+  pread  release-every=0 same-pcs  exit   0 | phase 2: 2000 PCs, 1995 failed, e.g. github.com/theupdateframework/notary/tuf.Repo.TargetMeta
+ d) no MADV_DONTNEED, page cache evicted, PCs not seen in phase 1
+  main   release-every=0 -new-pcs  exit   0 | phase 2: 2000 PCs, 0 failed, e.g. k8s.io/client-go/gentype.(*ClientWithListAndApply[*k8s.io/api/networking/v1alpha1.IPAddress,*k8s.io/api/networking/v1alpha1.IPAddressList,*k8s.io/client-go/applyconfigurations/networking/v1alpha1.IPAddressApplyConfiguration]).Get

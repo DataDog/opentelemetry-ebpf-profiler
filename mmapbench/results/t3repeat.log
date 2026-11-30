@@ -1,0 +1,31 @@
+run 1
+T3 reclaim in B ignores references from cgroup A
+   B reads x (older) then y (newer). x is kept hot by a process in A, y is never used again.
+   B is shrunk from 256 to 160 MiB. If A's references counted, y would go. If ignored, x goes.
+  B file 106M | y resident 83% | A file 0M before, 128M after (x refaulted by A)
+  PASS: B shrank to its limit
+  PASS: x evicted before y: all of x recharged to A, most of y kept
+T3b control: same, but the process keeping x hot runs inside B
+  y resident 24% | x resident 100%
+  PASS: control: own references count, y evicted instead of x
+run 2
+T3 reclaim in B ignores references from cgroup A
+   B reads x (older) then y (newer). x is kept hot by a process in A, y is never used again.
+   B is shrunk from 256 to 160 MiB. If A's references counted, y would go. If ignored, x goes.
+  B file 106M | y resident 83% | A file 0M before, 128M after (x refaulted by A)
+  PASS: B shrank to its limit
+  PASS: x evicted before y: all of x recharged to A, most of y kept
+T3b control: same, but the process keeping x hot runs inside B
+  y resident 24% | x resident 100%
+  PASS: control: own references count, y evicted instead of x
+run 3
+T3 reclaim in B ignores references from cgroup A
+   B reads x (older) then y (newer). x is kept hot by a process in A, y is never used again.
+   B is shrunk from 256 to 160 MiB. If A's references counted, y would go. If ignored, x goes.
+  B file 106M | y resident 83% | A file 0M before, 128M after (x refaulted by A)
+  PASS: B shrank to its limit
+  PASS: x evicted before y: all of x recharged to A, most of y kept
+T3b control: same, but the process keeping x hot runs inside B
+  y resident 24% | x resident 100%
+  PASS: control: own references count, y evicted instead of x
+RESULT: 9 passed, 0 failed
