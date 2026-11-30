@@ -22,6 +22,41 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/process"
 )
 
+const mprofTestSrc = `package main
+import "runtime"
+func main() { runtime.MemProfile(nil, true) }
+`
+
+const minimalTestSrc = `package main
+import "fmt"
+func main() { fmt.Println("ok") }
+`
+
+func initTestGoModule(t *testing.T, sources map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module mbucketstest\ngo 1.21\n"), 0o600))
+	for name, src := range sources {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600))
+	}
+	return dir
+}
+
+func buildTestGoBinary(t *testing.T, dir, srcName, outName, arch string, extraArgs ...string) string {
+	t.Helper()
+	outPath := filepath.Join(dir, outName)
+	args := append([]string{"build", "-o", outPath}, extraArgs...)
+	args = append(args, srcName)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	if arch != "" {
+		cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "go build %s failed: %s", outName, string(out))
+	return outPath
+}
+
 func encodeARM64(insns ...uint32) []byte {
 	b := make([]byte, len(insns)*4)
 	for i, insn := range insns {
@@ -31,31 +66,18 @@ func encodeARM64(insns ...uint32) []byte {
 }
 
 func TestExtractMbucketsAddress(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	// Write a standalone go.mod so cross-compilation works cleanly.
-	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module mbucketstest\ngo 1.21\n"), 0o600))
-
-	mprofSrc := `package main
-import "runtime"
-func main() { runtime.MemProfile(nil, true) }
-`
-	minimalSrc := `package main
-import "fmt"
-func main() { fmt.Println("ok") }
-`
-	mprofFile := filepath.Join(tmpDir, "mprof.go")
-	minimalFile := filepath.Join(tmpDir, "minimal.go")
-	require.NoError(t, os.WriteFile(mprofFile, []byte(mprofSrc), 0o600))
-	require.NoError(t, os.WriteFile(minimalFile, []byte(minimalSrc), 0o600))
+	tmpDir := initTestGoModule(t, map[string]string{
+		"mprof.go":   mprofTestSrc,
+		"minimal.go": minimalTestSrc,
+	})
 
 	arches := []string{"amd64", "arm64"}
 	programs := []struct {
 		name string
 		src  string
 	}{
-		{name: "mprof", src: mprofFile},
-		{name: "minimal", src: minimalFile},
+		{name: "mprof", src: "mprof.go"},
+		{name: "minimal", src: "minimal.go"},
 	}
 
 	for _, arch := range arches {
@@ -66,62 +88,39 @@ func main() { fmt.Println("ok") }
 					caseName += "_pie"
 				}
 				t.Run(caseName, func(t *testing.T) {
-					unstripped := filepath.Join(tmpDir, caseName+"_unstripped")
-					stripped := filepath.Join(tmpDir, caseName+"_stripped")
-
-					buildArgs := []string{"build", "-o", unstripped}
+					var baseArgs []string
 					if pie {
-						buildArgs = append(buildArgs, "-buildmode=pie")
+						baseArgs = append(baseArgs, "-buildmode=pie")
 					}
-					buildArgs = append(buildArgs, prog.src)
-					cmd := exec.Command("go", buildArgs...)
-					cmd.Dir = tmpDir
-					cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
-					out, err := cmd.CombinedOutput()
-					require.NoError(t, err, "go build unstripped failed: %s", string(out))
-
-					stripArgs := []string{"build", "-ldflags=-s -w", "-o", stripped}
-					if pie {
-						stripArgs = append(stripArgs, "-buildmode=pie")
-					}
-					stripArgs = append(stripArgs, prog.src)
-					cmd = exec.Command("go", stripArgs...)
-					cmd.Dir = tmpDir
-					cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
-					out, err = cmd.CombinedOutput()
-					require.NoError(t, err, "go build stripped failed: %s", string(out))
+					unstripped := buildTestGoBinary(t, tmpDir, prog.src, caseName+"_unstripped", arch, baseArgs...)
+					stripped := buildTestGoBinary(t, tmpDir, prog.src, caseName+"_stripped", arch, append([]string{"-ldflags=-s -w"}, baseArgs...)...)
 
 					// Ground truth from unstripped .symtab
 					uf, err := pfelf.Open(unstripped)
 					require.NoError(t, err)
 					defer uf.Close()
 
-					wantAddr, err := extractMbucketsAddress(uf, nil)
-					require.NoError(t, err)
+					wantAddr := extractMbucketsAddress(uf, nil)
 					require.NotZero(t, wantAddr, "unstripped binary should have runtime.mbuckets in .symtab")
 
 					// Also verify pclntab fallback on the unstripped binary matches .symtab
 					uPcln, err := elfunwindinfo.NewGopclntab(uf)
 					require.NoError(t, err)
 					defer uPcln.Close()
-					gotUnstrippedFallback := extractMbucketsFromPclntab(uf, uPcln)
-					require.Equal(t, wantAddr, gotUnstrippedFallback, "pclntab fallback on unstripped binary should match .symtab")
+					require.Equal(t, wantAddr, extractMbucketsFromPclntab(uf, uPcln), "pclntab fallback on unstripped binary should match .symtab")
 
 					// Stripped binary has no .symtab; must still find mbuckets via gopclntab
 					sf, err := pfelf.Open(stripped)
 					require.NoError(t, err)
 					defer sf.Close()
 
-					symtabOnly, err := extractMbucketsAddress(sf, nil)
-					require.NoError(t, err)
-					require.Zero(t, symtabOnly, "stripped binary should not have .symtab")
+					require.Zero(t, extractMbucketsAddress(sf, nil), "stripped binary should not have .symtab")
 
 					sPcln, err := elfunwindinfo.NewGopclntab(sf)
 					require.NoError(t, err)
 					defer sPcln.Close()
 
-					gotStripped, err := extractMbucketsAddress(sf, sPcln)
-					require.NoError(t, err)
+					gotStripped := extractMbucketsAddress(sf, sPcln)
 					require.NotZero(t, gotStripped)
 					require.True(t, isWritableDataAddr(sf, gotStripped))
 				})
@@ -134,28 +133,18 @@ func TestExtractMbucketsStripUnneededHost(t *testing.T) {
 	if _, err := exec.LookPath("strip"); err != nil {
 		t.Skip("strip not available")
 	}
-	tmpDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module mbucketstest\ngo 1.21\n"), 0o600))
-	src := filepath.Join(tmpDir, "main.go")
-	require.NoError(t, os.WriteFile(src, []byte("package main\nimport \"runtime\"\nfunc main() { runtime.MemProfile(nil, true) }\n"), 0o600))
-
-	unstripped := filepath.Join(tmpDir, "bin_unstripped")
+	tmpDir := initTestGoModule(t, map[string]string{"main.go": mprofTestSrc})
+	unstripped := buildTestGoBinary(t, tmpDir, "main.go", "bin_unstripped", "")
 	stripped := filepath.Join(tmpDir, "bin_stripped")
 
-	cmd := exec.Command("go", "build", "-o", unstripped, src)
-	cmd.Dir = tmpDir
+	cmd := exec.Command("strip", "--strip-unneeded", "-o", stripped, unstripped)
 	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "go build failed: %s", string(out))
-
-	cmd = exec.Command("strip", "--strip-unneeded", "-o", stripped, unstripped)
-	out, err = cmd.CombinedOutput()
 	require.NoError(t, err, "strip failed: %s", string(out))
 
 	uf, err := pfelf.Open(unstripped)
 	require.NoError(t, err)
 	defer uf.Close()
-	wantAddr, err := extractMbucketsAddress(uf, nil)
-	require.NoError(t, err)
+	wantAddr := extractMbucketsAddress(uf, nil)
 	require.NotZero(t, wantAddr)
 
 	sf, err := pfelf.Open(stripped)
@@ -165,22 +154,12 @@ func TestExtractMbucketsStripUnneededHost(t *testing.T) {
 	require.NoError(t, err)
 	defer sPcln.Close()
 
-	gotAddr, err := extractMbucketsAddress(sf, sPcln)
-	require.NoError(t, err)
-	require.Equal(t, wantAddr, gotAddr)
+	require.Equal(t, wantAddr, extractMbucketsAddress(sf, sPcln))
 }
 
 func TestLoaderMbucketsWithAndWithoutSymbolization(t *testing.T) {
-	tmpDir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module mbucketstest\ngo 1.21\n"), 0o600))
-	src := filepath.Join(tmpDir, "main.go")
-	require.NoError(t, os.WriteFile(src, []byte("package main\nimport \"runtime\"\nfunc main() { runtime.MemProfile(nil, true) }\n"), 0o600))
-
-	stripped := filepath.Join(tmpDir, "stripped_bin")
-	cmd := exec.Command("go", "build", "-ldflags=-s -w", "-o", stripped, src)
-	cmd.Dir = tmpDir
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "go build stripped failed: %s", string(out))
+	tmpDir := initTestGoModule(t, map[string]string{"main.go": mprofTestSrc})
+	stripped := buildTestGoBinary(t, tmpDir, "main.go", "stripped_bin", "", "-ldflags=-s -w")
 
 	libpfPID := libpf.PID(os.Getpid())
 	pid := process.New(libpfPID, libpfPID)
@@ -245,9 +224,7 @@ func TestFindMbucketsMatchesARM64(t *testing.T) {
 		{ldrX0_X1_post8, arm64asm.LDR},
 		{beqPlus12, arm64asm.B},
 	} {
-		var buf [4]byte
-		binary.LittleEndian.PutUint32(buf[:], tc.insn)
-		inst, err := arm64asm.Decode(buf[:])
+		inst, err := arm64asm.Decode(encodeARM64(tc.insn))
 		require.NoError(t, err)
 		require.Equal(t, tc.want, inst.Op)
 	}
@@ -420,7 +397,7 @@ func TestResolveMbucketsMatchesDisambiguation(t *testing.T) {
 	require.Zero(t, got)
 }
 
-func TestResolveMbucketsMatchesFailClosed(t *testing.T) {
+func TestUniqueValidTarget(t *testing.T) {
 	f := &pfelf.File{
 		Sections: []pfelf.Section{},
 		Progs: []pfelf.Prog{

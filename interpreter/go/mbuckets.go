@@ -24,7 +24,7 @@ type mbucketsMatch struct {
 	target uint64
 }
 
-func extractMbucketsAddress(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) (uint64, error) {
+func extractMbucketsAddress(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) uint64 {
 	var mbucketsSym libpf.Symbol
 	err := file.VisitSymbols(func(sym libpf.Symbol) bool {
 		if sym.Name == "runtime.mbuckets" {
@@ -37,14 +37,14 @@ func extractMbucketsAddress(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) 
 		log.Debugf("failed to visit symbols for mbuckets extraction: %v", err)
 	}
 	if err == nil && mbucketsSym.Address != 0 {
-		return uint64(mbucketsSym.Address), nil
+		return uint64(mbucketsSym.Address)
 	}
 
 	if pclntab == nil {
-		return 0, nil
+		return 0
 	}
 
-	return extractMbucketsFromPclntab(file, pclntab), nil
+	return extractMbucketsFromPclntab(file, pclntab)
 }
 
 func extractMbucketsFromPclntab(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab) uint64 {
@@ -139,7 +139,7 @@ func isWritableDataAddr(file *pfelf.File, addr uint64) bool {
 	if err := file.LoadSections(); err == nil && len(file.Sections) > 0 {
 		for _, s := range file.Sections {
 			if s.Type == elf.SHT_NOBITS && s.Flags&elf.SHF_WRITE != 0 {
-				if addr >= uint64(s.Addr) && addr < uint64(s.Addr+s.Size) {
+				if addr >= s.Addr && addr < s.Addr+s.Size {
 					return true
 				}
 			}
@@ -149,14 +149,14 @@ func isWritableDataAddr(file *pfelf.File, addr uint64) bool {
 
 	for _, p := range file.Progs {
 		if p.Type == elf.PT_GNU_RELRO {
-			if addr >= uint64(p.Vaddr) && addr < uint64(p.Vaddr+p.Memsz) {
+			if addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
 				return false
 			}
 		}
 	}
 	for _, p := range file.Progs {
 		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_W != 0 {
-			if addr >= uint64(p.Vaddr) && addr < uint64(p.Vaddr+p.Memsz) {
+			if addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
 				return true
 			}
 		}

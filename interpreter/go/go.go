@@ -134,12 +134,6 @@ func loader(cfg Config, info *interpreter.LoaderInfo) (interpreter.Data, error) 
 
 	pclntab, err := elfunwindinfo.NewGopclntab(file)
 	if err == nil {
-		defer func() {
-			if pclntab != nil {
-				pclntab.Close()
-			}
-		}()
-
 		tlsOffset, err := extractTLSGOffset(file, pclntab)
 		switch {
 		case errors.Is(err, libpf.ErrSymbolNotFound):
@@ -154,20 +148,20 @@ func loader(cfg Config, info *interpreter.LoaderInfo) (interpreter.Data, error) 
 	}
 
 	if !cfg.IsOOMDisabled() {
-		mbucketsAddr, err := extractMbucketsAddress(file, pclntab)
-		if err != nil {
-			return nil, fmt.Errorf("failed to extract mbuckets offset: %w", err)
-		}
+		mbucketsAddr := extractMbucketsAddress(file, pclntab)
 		if mbucketsAddr != 0 {
 			log.Infof("file %s mbuckets at 0x%x", info.FileName(), mbucketsAddr)
 		}
 		d.offsets.Mbuckets_addr = mbucketsAddr
 	}
 
-	if pclntab != nil && !cfg.IsSymbolizationDisabled() {
-		d.pclntab = pclntab
-		d.refs.Store(1)
-		pclntab = nil
+	if pclntab != nil {
+		if cfg.IsSymbolizationDisabled() {
+			_ = pclntab.Close()
+		} else {
+			d.pclntab = pclntab
+			d.refs.Store(1)
+		}
 	}
 
 	log.Infof("file %s go version %s", info.FileName(), goVersion)
