@@ -151,16 +151,10 @@ func loader(cfg Config, info *interpreter.LoaderInfo) (interpreter.Data, error) 
 		default:
 			log.Warnf("failed to extract TLS offset: %s", err)
 		}
-
-		if !cfg.IsSymbolizationDisabled() {
-			d.pclntab = pclntab
-			d.refs.Store(1)
-			pclntab = nil
-		}
 	}
 
 	if !cfg.IsOOMDisabled() {
-		mbucketsAddr, err := extractMbucketsAddress(file)
+		mbucketsAddr, err := extractMbucketsAddress(file, pclntab)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract mbuckets offset: %w", err)
 		}
@@ -168,6 +162,12 @@ func loader(cfg Config, info *interpreter.LoaderInfo) (interpreter.Data, error) 
 			log.Infof("file %s mbuckets at 0x%x", info.FileName(), mbucketsAddr)
 		}
 		d.offsets.Mbuckets_addr = mbucketsAddr
+	}
+
+	if pclntab != nil && !cfg.IsSymbolizationDisabled() {
+		d.pclntab = pclntab
+		d.refs.Store(1)
+		pclntab = nil
 	}
 
 	log.Infof("file %s go version %s", info.FileName(), goVersion)
