@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	cachePEBSMmapPages     = 16
+	cachePEBSMmapPages     = 64
 	cachePEBSWakeupEvents  = 1
 	cacheMemLoadsPeriod    = 10_000
 	cacheMemStoresPeriod   = 200_000
@@ -996,7 +996,8 @@ func buildPEBSAttr(evSpec RawPMUEvent, period uint64, prec int) *perf.Attr {
 		ClockID: unix.CLOCK_MONOTONIC,
 		SampleFormat: perf.SampleFormat{
 			IP: true, Tid: true, Time: true, Addr: true,
-			CPU: true, Weight: true, DataSource: true,
+			// Callchain is required: precise_ip + bpf_get_stack returns EPROTO without PERF_SAMPLE_CALLCHAIN.
+			CPU: true, Weight: true, DataSource: true, Callchain: true,
 		},
 		Options: perf.Options{
 			PreciseIP:  perf.Skid(prec),
@@ -1017,6 +1018,9 @@ func (cp *CacheProfiler) openFreqEvent(spec pmuOpenSpec) ([]*perf.Event, int, er
 			Type:    perf.RawEvent,
 			Config:  spec.evSpec.Config,
 			Config1: spec.evSpec.Config1,
+			SampleFormat: perf.SampleFormat{
+				Callchain: prec > 0,
+			},
 			Options: perf.Options{PreciseIP: perf.Skid(prec)},
 		}
 		attr.SetSampleFreq(spec.period)

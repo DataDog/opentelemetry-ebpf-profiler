@@ -573,4 +573,5 @@ func TestBuildPEBSAttrSetsWakeupEvents(t *testing.T) {
 	attr := buildPEBSAttr(DefaultIceLakeEvents().MemLoads, cacheMemLoadsPeriod, cacheMaxPEBSPrecise)
 	assert.Equal(t, uint32(cachePEBSWakeupEvents), attr.Wakeup)
 	assert.False(t, attr.Options.Watermark)
+	assert.True(t, attr.SampleFormat.Callchain)
 }
