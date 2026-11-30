@@ -24,9 +24,9 @@ import (
 )
 
 const (
-	cachePEBSMmapPages     = 64
-	cachePEBSWakeupEvents  = 1
-	cacheMemLoadsPeriod    = 10_000
+	cachePEBSMmapPages     = 16
+	cachePEBSWakeupEvents  = 64
+	cacheMemLoadsPeriod    = 100_000
 	cacheMemStoresPeriod   = 200_000
 	cacheL1IFreqHz         = 25
 	cacheDTLBFreqHz        = 25
