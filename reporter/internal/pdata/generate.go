@@ -146,16 +146,7 @@ func (p *Pdata) setProfile(
 	profile pprofile.Profile,
 	collectionStartTime, collectionEndTime time.Time,
 ) error {
-	if profileType.PeriodType != "" {
-		profile.SetPeriod(1e9 / int64(p.samplesPerSecond))
-		pt := profile.PeriodType()
-		pt.SetTypeStrindex(stringSet.Add(profileType.PeriodType))
-		pt.SetUnitStrindex(stringSet.Add(profileType.PeriodUnit))
-	}
-
-	st := profile.SampleType()
-	st.SetTypeStrindex(stringSet.Add(profileType.SampleType))
-	st.SetUnitStrindex(stringSet.Add(profileType.SampleUnit))
+	setProfileHeader(profile, stringSet, attrMgr, profileType, p.samplesPerSecond)
 
 	for sampleKey, traceInfo := range events {
 		sample := profile.Samples().AppendEmpty()

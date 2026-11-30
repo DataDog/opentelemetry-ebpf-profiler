@@ -23,6 +23,7 @@ type TraceEventMeta struct {
 	Timestamp      libpf.UnixTime64
 	CPU            uint32
 	ProfileType    *TypeMetadata
+	CacheMeta      *CacheAttrMeta
 	Value          int64
 	PID, TID       libpf.PID
 	SpanID         libpf.APMSpanID
@@ -117,4 +118,39 @@ type TypeMetadata struct {
 	// ReportValues indicates whether a sample's value should be included
 	// in the exported sample (e.g. off-CPU durations).
 	ReportValues bool
+
+	// Period overrides the default sampling period when > 0 (e.g. PEBS event period).
+	Period int64
+
+	// PeriodFunc, if non-nil, dynamically returns the current sampling period (e.g. after rate backoff).
+	PeriodFunc func() int64
+
+	// PMUEvent and PreciseIP populate Contract 1 profile-level attributes when PMUEvent is non-empty.
+	PMUEvent  string
+	PreciseIP int64
+
+	// PreciseIPFunc, if non-nil, dynamically returns the negotiated precise_ip level.
+	PreciseIPFunc func() int64
+}
+
+// EffectivePeriod returns the dynamic period if PeriodFunc is set, otherwise Period.
+func (m *TypeMetadata) EffectivePeriod() int64 {
+	if m == nil {
+		return 0
+	}
+	if m.PeriodFunc != nil {
+		return m.PeriodFunc()
+	}
+	return m.Period
+}
+
+// EffectivePreciseIP returns the dynamic precise_ip if PreciseIPFunc is set, otherwise PreciseIP.
+func (m *TypeMetadata) EffectivePreciseIP() int64 {
+	if m == nil {
+		return 0
+	}
+	if m.PreciseIPFunc != nil {
+		return m.PreciseIPFunc()
+	}
+	return m.PreciseIP
 }

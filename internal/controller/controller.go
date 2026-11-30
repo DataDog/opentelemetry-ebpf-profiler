@@ -91,6 +91,7 @@ func (c *Controller) Start(ctx context.Context) error {
 		FilterIdleFrames:            !c.config.SendIdleFrames,
 		FilterMinProcessAge:         c.config.FilterMinProcessAge,
 		SamplesPerSecond:            c.config.SamplesPerSecond,
+		CacheProfiling:              c.config.CacheProfiling,
 		MapScaleFactor:              int(c.config.MapScaleFactor),
 		FrameCacheSize:              uint32(c.config.FrameCacheSize),
 		KernelVersionCheck:          !c.config.NoKernelVersionCheck,
@@ -123,6 +124,12 @@ func (c *Controller) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to attach to perf event: %w", err)
 	}
 	log.Info("Attached tracer program")
+
+	if c.config.CacheProfiling {
+		if err := trc.AttachCacheProfiler(ctx, c.config.PinnedCPUIDs); err != nil {
+			log.Warnf("Cache profiler attach failed, continuing without cache profiling: %v", err)
+		}
+	}
 
 	if c.config.ProbabilisticThreshold < tracer.ProbabilisticThresholdMax {
 		trc.StartProbabilisticProfiling(ctx)

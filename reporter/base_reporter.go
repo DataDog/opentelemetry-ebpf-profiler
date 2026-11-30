@@ -6,7 +6,10 @@ package reporter // import "go.opentelemetry.io/ebpf-profiler/reporter"
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/xsync"
@@ -75,8 +78,10 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 
 	rtp := (*eventsTree)[key]
 	// Compared by hash to skip the map write-back when nothing changed.
+	// Merge instead of overwriting so non-cache traces for the same PID never
+	// clobber cache.* resource attributes (N-4).
 	if meta.ResourceAttrs.Equivalent() != rtp.ResourceAttrs.Equivalent() {
-		rtp.ResourceAttrs = meta.ResourceAttrs
+		rtp.ResourceAttrs = mergeResourceAttrSets(rtp.ResourceAttrs, meta.ResourceAttrs)
 		(*eventsTree)[key] = rtp
 	}
 	if _, exists := rtp.Events[meta.ProfileType]; !exists {
@@ -105,4 +110,23 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 		Labels:     trace.CustomLabels,
 	}
 	return nil
+}
+
+func mergeResourceAttrSets(existing, incoming attribute.Set) attribute.Set {
+	if existing.Len() == 0 {
+		return incoming
+	}
+	var preservedCache []attribute.KeyValue
+	for _, kv := range existing.ToSlice() {
+		if strings.HasPrefix(string(kv.Key), "cache.") {
+			preservedCache = append(preservedCache, kv)
+		}
+	}
+	if len(preservedCache) == 0 {
+		return incoming
+	}
+	merged := make([]attribute.KeyValue, 0, len(preservedCache)+incoming.Len())
+	merged = append(merged, preservedCache...)
+	merged = append(merged, incoming.ToSlice()...)
+	return attribute.NewSet(merged...)
 }

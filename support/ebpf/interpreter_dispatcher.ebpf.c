@@ -335,15 +335,29 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
 
   trace->frame_data_end = trace->variable_data_end;
 
-  // Does not return once it dispatches, so anything below runs only when the
-  // Go path did not fill custom labels.
-  maybe_add_go_custom_labels(ctx, record);
+  // Cache origins skip Go custom labels to avoid tail-call overhead and
+  // keep a single return path back to bpf_overflow_handler (D-2).
+  bool is_pebs_cache =
+    trace->origin != 0 &&
+    (trace->origin == origin_id_cache_load || trace->origin == origin_id_cache_store);
+  bool is_cache_origin =
+    is_pebs_cache ||
+    (trace->origin != 0 &&
+     (trace->origin == origin_id_cache_l1i || trace->origin == origin_id_cache_dtlb));
+
+  if (!is_cache_origin) {
+    // Does not return once it dispatches, so anything below runs only when the
+    // Go path did not fill custom labels.
+    maybe_add_go_custom_labels(ctx, record);
+  }
 
   maybe_add_thread_context_info(trace);
 
   send_trace(ctx, trace);
 
-  return 0;
+  // Returning 1 invokes orig_overflow_handler so the kernel emits the PEBS
+  // PERF_RECORD_SAMPLE into the perf mmap ring buffer (D-2).
+  return is_pebs_cache ? 1 : 0;
 }
 MULTI_USE_FUNC(unwind_stop)
 

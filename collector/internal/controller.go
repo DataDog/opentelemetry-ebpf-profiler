@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/times"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
@@ -74,6 +75,11 @@ func NewController(cfg *controller.Config, rs receiver.Settings,
 		}
 	}
 
+	var extraSampleAttrProd samples.SampleAttrProducer
+	if cfg.CacheProfiling {
+		extraSampleAttrProd = &samples.CacheSampleAttrProducer{}
+	}
+
 	rep, err := cfg.ReporterFactory(&reporter.Config{
 		Name:                   metadata.ScopeName,
 		Version:                version,
@@ -85,6 +91,7 @@ func NewController(cfg *controller.Config, rs receiver.Settings,
 		ReportInterval:         intervals.ReportInterval(),
 		ReportJitter:           cfg.ReporterJitter,
 		SamplesPerSecond:       cfg.SamplesPerSecond,
+		ExtraSampleAttrProd:    extraSampleAttrProd,
 	}, nextConsumer)
 	if err != nil {
 		return nil, err

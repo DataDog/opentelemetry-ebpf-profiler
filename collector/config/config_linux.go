@@ -73,6 +73,7 @@ type Config struct {
 	OBIProcessCtx               bool                               `mapstructure:"obi_process_ctx"`
 	TargetCPUIDs                string                             `mapstructure:"pin_cpu_ids"`
 	Probes                      []component.ID                     `mapstructure:"probes"`
+	CacheProfiling              bool                               `mapstructure:"cache_profiling"`
 	PIDNamespaceTranslationMode tracer.PIDNamespaceTranslationMode `mapstructure:"pid_namespace_translation_mode"`
 
 	// Configuration options that users can not set directly:

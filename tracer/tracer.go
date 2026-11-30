@@ -156,6 +156,16 @@ type Tracer struct {
 	// perfEntrypoints holds a list of frequency based perf events that are opened on the system.
 	perfEntrypoints xsync.RWMutex[[]*perf.Event]
 
+	// cacheProfiler manages optional Intel Ice Lake PMU/PEBS cache profiling.
+	cacheProfiler atomic.Pointer[CacheProfiler]
+
+	// pmTraceMu serializes ProcessManager.HandleTraceWithCacheMeta between the
+	// main trace handler and deferred PEBS-matched cache traces.
+	pmTraceMu sync.Mutex
+
+	// traceReporter receives traces directly for PEBS leaf-IP fallback records.
+	traceReporter reporter.TraceReporter
+
 	lifecycleCtx    context.Context
 	lifecycleCancel context.CancelFunc
 	mmapEventOnce   func() error
@@ -274,6 +284,8 @@ type Config struct {
 	IncludeEnvVars libpf.Set[string]
 	// BPFFSRoot is the root path to BPF filesystem for pinned maps and programs.
 	BPFFSRoot string
+	// CacheProfiling enables Intel Ice Lake PMU/PEBS CPU cache access profiling.
+	CacheProfiling bool
 	// OBIProcessCtx enable the use of a known shared eBPF map with OBI.
 	OBIProcessCtx bool
 	// ProcessMetaEnrichers are optional hooks for enriching process metadata at
@@ -380,6 +392,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		lifecycleCancel:        lifecycleCancel,
 		kernelSymbolizer:       kernelSymbolizer,
 		processManager:         processManager,
+		traceReporter:          cfg.TraceReporter,
 		triggerPIDProcessing:   make(chan bool, 1),
 		tracePool:              newTracePool(),
 		pidEvents:              make(chan libpf.PIDTID, pidEventBufferSize),
@@ -400,6 +413,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 	tracer.mmapEventOnce = sync.OnceValue(func() error {
 		return tracer.startMmapEventMonitor(tracer.lifecycleCtx)
 	})
+	tracer.bindCacheOriginMetadata()
 
 	return tracer, nil
 }
@@ -417,6 +431,10 @@ func (t *Tracer) Close() {
 		t.mmapReader.Close()
 	}
 	t.mmapEventMu.Unlock()
+
+	if cp := t.cacheProfiler.Swap(nil); cp != nil {
+		cp.Close()
+	}
 
 	events := t.perfEntrypoints.WLock()
 	terminatePerfEvents(*events)
@@ -533,7 +551,7 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 	}
 
 	if err = loadPerfUnwinders(coll, ebpfProgs, ebpfMaps["perf_progs"], tailCallProgs,
-		cfg.BPFVerifierLogLevel); err != nil {
+		cfg.BPFVerifierLogLevel, cfg.CacheProfiling); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load perf eBPF programs: %v", err)
 	}
 
@@ -799,7 +817,7 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 // loadPerfUnwinders loads all perf eBPF Programs and their tail call targets.
 func loadPerfUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.Program,
 	tailcallMap *cebpf.Map, tailCallProgs []ProgLoaderHelper,
-	bpfVerifierLogLevel uint32,
+	bpfVerifierLogLevel uint32, cacheProfiling bool,
 ) error {
 	programOptions := cebpf.ProgramOptions{
 		LogLevel: cebpf.LogLevel(bpfVerifierLogLevel),
@@ -825,6 +843,7 @@ func loadPerfUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.P
 			NoTailCallTarget: true,
 			Enable:           true,
 		})
+	progs = append(progs, cacheEntrypointProgs(cacheProfiling)...)
 
 	for _, unwindProg := range progs {
 		if !unwindProg.Enable {
@@ -1375,7 +1394,15 @@ func (t *Tracer) HandleTrace(bpfTrace *libpf.EbpfTrace) {
 	}
 
 	origin := bpfTrace.Origin
-	trace := t.processManager.HandleTrace(bpfTrace, t.origins.lookup(origin))
+	profileType := t.origins.lookup(origin)
+	cacheMeta, extraResourceAttrs, emit := t.enrichCacheTrace(bpfTrace, profileType)
+	if !emit {
+		t.tracePool.Put(bpfTrace)
+		return
+	}
+	t.pmTraceMu.Lock()
+	trace := t.processManager.HandleTraceWithCacheMeta(bpfTrace, profileType, cacheMeta, extraResourceAttrs)
+	t.pmTraceMu.Unlock()
 	t.tracePool.Put(bpfTrace)
 
 	// Post-handlers gated by origin receive the symbolized result.
@@ -1394,6 +1421,9 @@ type originRegistry struct {
 
 	// types maps a trace origin (uint16) to its *samples.TypeMetadata.
 	types sync.Map
+
+	// bySampleType maps a profile sample type name to its *samples.TypeMetadata.
+	bySampleType sync.Map
 }
 
 // Register hands out a fresh origin ID and stores metadata for it, keyed by
@@ -1404,6 +1434,9 @@ func (r *originRegistry) Register(metadata *samples.TypeMetadata) (uint16, error
 	}
 	id := uint16(r.lastID.Add(1))
 	r.types.Store(id, metadata)
+	if metadata != nil && metadata.SampleType != "" {
+		r.bySampleType.Store(metadata.SampleType, metadata)
+	}
 	return id, nil
 }
 
@@ -1411,6 +1444,15 @@ func (r *originRegistry) Register(metadata *samples.TypeMetadata) (uint16, error
 // origin is unknown.
 func (r *originRegistry) lookup(origin uint16) *samples.TypeMetadata {
 	v, ok := r.types.Load(origin)
+	if !ok {
+		return nil
+	}
+	return v.(*samples.TypeMetadata)
+}
+
+// lookupBySampleType returns the profile type metadata registered for sampleType, or nil.
+func (r *originRegistry) lookupBySampleType(sampleType string) *samples.TypeMetadata {
+	v, ok := r.bySampleType.Load(sampleType)
 	if !ok {
 		return nil
 	}

@@ -388,3 +388,50 @@ func BenchmarkHashFrameCacheKey(b *testing.B) {
 		hashFrameCacheKey(key)
 	}
 }
+
+type leafTraceCapture struct {
+	traces []*libpf.Trace
+}
+
+func (c *leafTraceCapture) ReportTraceEvent(trace *libpf.Trace, _ *samples.TraceEventMeta) error {
+	c.traces = append(c.traces, trace)
+	return nil
+}
+
+func TestHandleLeafIPTraceSymbolizesMapping(t *testing.T) {
+	capture := &leafTraceCapture{}
+	fileID := libpf.NewFileID(0x11223344, 0x55667788)
+	fm := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   fileID,
+			FileName: libpf.Intern("/usr/bin/myservice"),
+		}),
+		Start: 0x1000,
+		End:   0x5000,
+	})
+	pm := &ProcessManager{
+		pidToProcessInfo: map[libpf.PID]*processInfo{
+			42: {
+				mappings: []Mapping{
+					{Vaddr: 0x7f0000001000, Length: 0x4000, FrameMapping: fm},
+				},
+			},
+		},
+		traceReporter: capture,
+	}
+
+	trace := pm.HandleLeafIPTrace(
+		42, 101, 1_000_000, 3, 0x7f0000001234,
+		&samples.TypeMetadata{SampleType: "cache_load_latency", SampleUnit: "cycles"},
+		&samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 210, CPUID: 3},
+		210, nil,
+	)
+
+	require.Len(t, capture.traces, 1)
+	require.Len(t, trace.Frames, 1)
+	frame := trace.Frames[0].Value()
+	assert.Equal(t, libpf.NativeFrame, frame.Type)
+	assert.Equal(t, libpf.AddressOrLineno(0x1234), frame.AddressOrLineno)
+	assert.True(t, frame.Mapping.Valid())
+	assert.Equal(t, "/usr/bin/myservice", frame.Mapping.Value().File.Value().FileName.String())
+}

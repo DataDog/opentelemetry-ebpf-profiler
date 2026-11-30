@@ -846,5 +846,9 @@ func setOriginIDs(coll *cebpf.CollectionSpec, cfg *Config, origins *originRegist
 		return fmt.Errorf("failed to set origin_id_sampling: %v", err)
 	}
 
+	if cfg.CacheProfiling {
+		return registerCacheOriginIDs(coll, origins)
+	}
+
 	return nil
 }

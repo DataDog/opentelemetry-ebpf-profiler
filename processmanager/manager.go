@@ -14,6 +14,7 @@ import (
 
 	lru "github.com/elastic/go-freelru"
 	"github.com/zeebo/xxh3"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 
@@ -386,46 +387,24 @@ func hashFrameCacheKey(fk frameCacheKey) uint32 {
 // trace handling to a goroutine pool, the caching strategy needs to be updated
 // accordingly.
 func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata) *libpf.Trace {
-	procMeta, resourceAttrs := pm.metaForPID(bpfTrace.PID)
-	meta := &samples.TraceEventMeta{
-		Timestamp:      libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
-		Comm:           bpfTrace.Comm,
-		PID:            bpfTrace.PID,
-		TID:            bpfTrace.TID,
-		APMServiceName: "", // filled in below
-		CPU:            bpfTrace.CpuID,
-		ExecutablePath: procMeta.Executable,
-		ContainerID:    procMeta.ContainerID,
-		ProfileType:    profileType,
-		Value:          bpfTrace.Value,
-		EnvVars:        procMeta.EnvVariables,
-		ResourceAttrs:  resourceAttrs,
-		TraceID:        bpfTrace.APMTraceID,
-		SpanID:         bpfTrace.APMTransactionID,
-		ExtraMeta:      procMeta.ExtraMeta,
-	}
+	return pm.HandleTraceWithCacheMeta(bpfTrace, profileType, nil, nil)
+}
 
-	pid := bpfTrace.PID
-	trace := &libpf.Trace{
-		Frames:       make(libpf.Frames, 0, int(bpfTrace.NumKernelFrames)+int(bpfTrace.NumFrames)),
-		CustomLabels: bpfTrace.CustomLabels,
+// HandleTraceWithCacheMeta processes and reports the given eBPF trace with optional
+// correlated cache sample metadata and extra resource attributes (e.g. PMU/topdown/THP).
+func mergeResourceAttrs(base attribute.Set, extra []attribute.KeyValue) attribute.Set {
+	if len(extra) == 0 {
+		return base
 	}
+	merged := make([]attribute.KeyValue, 0, base.Len()+len(extra))
+	merged = append(merged, base.ToSlice()...)
+	merged = append(merged, extra...)
+	return attribute.NewSet(merged...)
+}
 
-	cacheMiss := uint64(0)
-	cacheHit := uint64(0)
-
-	numKernelFrames := int(bpfTrace.NumKernelFrames)
-	if numKernelFrames > len(bpfTrace.FrameData) {
-		log.Errorf("Kernel frame count %d exceeds frame data length %d", numKernelFrames, len(bpfTrace.FrameData))
-		numKernelFrames = len(bpfTrace.FrameData)
-	}
-	if numKernelFrames > 0 {
-		hits, misses := pm.appendKernelFrames(bpfTrace.FrameData[:numKernelFrames], &trace.Frames)
-		cacheHit += hits
-		cacheMiss += misses
-	}
-
-	userFrameData := bpfTrace.FrameData[numKernelFrames:]
+func (pm *ProcessManager) symbolizeUserFrames(
+	pid libpf.PID, userFrameData []uint64, trace *libpf.Trace,
+) (cacheHit, cacheMiss uint64) {
 	for frames := libpf.EbpfFrame(userFrameData); len(frames) > 0; frames = frames[frames.Length():] {
 		frame := frames[:frames.Length()]
 		if frame.Flags().Error() {
@@ -445,37 +424,169 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 		}
 		copy(key.data[:], frame)
 		if cached, ok := pm.frameCache.Get(key); ok {
-			// Fast path
 			cacheHit++
 			trace.Frames = append(trace.Frames, cached...)
-		} else {
-			// Slow path: convert trace.
-			if pm.convertFrame(pid, frame, &trace.Frames) {
-				cacheMiss++
-				pm.frameCache.Add(key, slices.Clone(trace.Frames[oldLen:len(trace.Frames)]))
-			}
+			continue
+		}
+		if pm.convertFrame(pid, frame, &trace.Frames) {
+			cacheMiss++
+			pm.frameCache.Add(key, slices.Clone(trace.Frames[oldLen:len(trace.Frames)]))
 		}
 	}
+	return cacheHit, cacheMiss
+}
+
+func (pm *ProcessManager) releaseInterpreterResources(pid libpf.PID) {
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	for _, instance := range pm.interpreters[pid] {
+		if err := instance.ReleaseResources(); err != nil {
+			log.Warnf("Failed to release resources for %d: %v", pid, err)
+		}
+	}
+}
+
+func (pm *ProcessManager) HandleTraceWithCacheMeta(
+	bpfTrace *libpf.EbpfTrace,
+	profileType *samples.TypeMetadata,
+	cacheMeta *samples.CacheAttrMeta,
+	extraResourceAttrs []attribute.KeyValue,
+) *libpf.Trace {
+	procMeta, resourceAttrs := pm.metaForPID(bpfTrace.PID)
+	meta := &samples.TraceEventMeta{
+		Timestamp:      libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
+		Comm:           bpfTrace.Comm,
+		PID:            bpfTrace.PID,
+		TID:            bpfTrace.TID,
+		APMServiceName: "", // filled in below
+		CPU:            bpfTrace.CpuID,
+		ExecutablePath: procMeta.Executable,
+		ContainerID:    procMeta.ContainerID,
+		ProfileType:    profileType,
+		CacheMeta:      cacheMeta,
+		Value:          bpfTrace.Value,
+		EnvVars:        procMeta.EnvVariables,
+		ResourceAttrs:  mergeResourceAttrs(resourceAttrs, extraResourceAttrs),
+		TraceID:        bpfTrace.APMTraceID,
+		SpanID:         bpfTrace.APMTransactionID,
+		ExtraMeta:      procMeta.ExtraMeta,
+	}
+
+	trace := &libpf.Trace{
+		Frames:       make(libpf.Frames, 0, int(bpfTrace.NumKernelFrames)+int(bpfTrace.NumFrames)),
+		CustomLabels: bpfTrace.CustomLabels,
+	}
+
+	numKernelFrames := min(int(bpfTrace.NumKernelFrames), len(bpfTrace.FrameData))
+	if int(bpfTrace.NumKernelFrames) > len(bpfTrace.FrameData) {
+		log.Errorf("Kernel frame count %d exceeds frame data length %d",
+			bpfTrace.NumKernelFrames, len(bpfTrace.FrameData))
+	}
+	var cacheHit, cacheMiss uint64
+	if numKernelFrames > 0 {
+		cacheHit, cacheMiss = pm.appendKernelFrames(bpfTrace.FrameData[:numKernelFrames], &trace.Frames)
+	}
+
+	uHit, uMiss := pm.symbolizeUserFrames(bpfTrace.PID, bpfTrace.FrameData[numKernelFrames:], trace)
+	cacheHit += uHit
+	cacheMiss += uMiss
 	if cacheMiss != 0 {
 		pm.frameCacheMiss.Add(cacheMiss)
 	}
 	if cacheHit != 0 {
 		pm.frameCacheHit.Add(cacheHit)
 	}
-	pm.mu.RLock()
-	// Release resources that were used to symbolize this stack.
-	for _, instance := range pm.interpreters[pid] {
-		if err := instance.ReleaseResources(); err != nil {
-			log.Warnf("Failed to release resources for %d: %v", pid, err)
-		}
-	}
-	pm.mu.RUnlock()
+	pm.releaseInterpreterResources(bpfTrace.PID)
 
 	meta.APMServiceName = pm.maybeNotifyAPMAgent(bpfTrace, trace, 1)
-
 	if err := pm.traceReporter.ReportTraceEvent(trace, meta); err != nil {
 		log.Errorf("Failed to report trace event: %v", err)
 	}
 
+	return trace
+}
+
+// findMappingByVaddr locates the executable mapping containing virtual address addr for pid.
+func (pm *ProcessManager) findMappingByVaddr(pid libpf.PID, addr libpf.Address) (Mapping, bool) {
+	pm.mu.RLock()
+	procInfo, ok := pm.pidToProcessInfo[pid]
+	var maps []Mapping
+	if ok {
+		maps = procInfo.mappings
+	}
+	pm.mu.RUnlock()
+
+	for i := range maps {
+		m := &maps[i]
+		if m.Length > 0 && addr >= m.Vaddr && uint64(addr-m.Vaddr) < m.Length {
+			return *m, true
+		}
+	}
+	return Mapping{}, false
+}
+
+func (pm *ProcessManager) symbolizeLeafIP(pid libpf.PID, ip uint64, dst *libpf.Frames) {
+	if ip == 0 {
+		return
+	}
+	addr := libpf.Address(ip)
+	if pm.kernelSymbols != nil {
+		snapshot := pm.kernelSymbols.Snapshot()
+		if resolution, resolved := snapshot.ResolveAddress(addr); resolved {
+			frame, _ := symbolizeKernelFrame(addr, resolution)
+			*dst = append(*dst, frame)
+			return
+		}
+	}
+	if m, ok := pm.findMappingByVaddr(pid, addr); ok && m.FrameMapping.Valid() {
+		elfAddr := m.FrameMapping.Value().Start + (addr - m.Vaddr)
+		dst.Append(&libpf.Frame{
+			Type:            libpf.NativeFrame,
+			AddressOrLineno: libpf.AddressOrLineno(elfAddr),
+			Mapping:         m.FrameMapping,
+		})
+		return
+	}
+	dst.Append(&libpf.Frame{
+		Type:            libpf.NativeFrame,
+		AddressOrLineno: libpf.AddressOrLineno(ip),
+	})
+}
+
+// HandleLeafIPTrace symbolizes a single leaf IP (for PEBS fallback records, design D-3)
+// using process mappings or kernel symbols, enriches with process metadata, and reports it.
+func (pm *ProcessManager) HandleLeafIPTrace(
+	pid, tid libpf.PID,
+	ktimeNS uint64,
+	cpu uint32,
+	ip uint64,
+	profileType *samples.TypeMetadata,
+	cacheMeta *samples.CacheAttrMeta,
+	value int64,
+	extraResourceAttrs []attribute.KeyValue,
+) *libpf.Trace {
+	procMeta, resourceAttrs := pm.metaForPID(pid)
+	trace := &libpf.Trace{
+		Frames: make(libpf.Frames, 0, 1),
+	}
+	pm.symbolizeLeafIP(pid, ip, &trace.Frames)
+
+	meta := &samples.TraceEventMeta{
+		Timestamp:      libpf.UnixTime64(times.KTime(ktimeNS).UnixNano()),
+		PID:            pid,
+		TID:            tid,
+		CPU:            cpu,
+		ExecutablePath: procMeta.Executable,
+		ContainerID:    procMeta.ContainerID,
+		ProfileType:    profileType,
+		CacheMeta:      cacheMeta,
+		Value:          value,
+		EnvVars:        procMeta.EnvVariables,
+		ResourceAttrs:  mergeResourceAttrs(resourceAttrs, extraResourceAttrs),
+		ExtraMeta:      procMeta.ExtraMeta,
+	}
+	if err := pm.traceReporter.ReportTraceEvent(trace, meta); err != nil {
+		log.Errorf("Failed to report PEBS fallback trace event: %v", err)
+	}
 	return trace
 }

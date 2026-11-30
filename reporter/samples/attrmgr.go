@@ -97,3 +97,15 @@ func (m *AttrTableManager) appendAny(
 	m.indices[compoundKey] = newIndex
 	attrs.Append(newIndex)
 }
+
+func (m *AttrTableManager) appendIntIndex(key attribute.Key, value int64) int32 {
+	slice := pcommon.NewInt32Slice()
+	m.AppendInt(slice, key, value)
+	return slice.At(0)
+}
+
+func (m *AttrTableManager) appendStrIndex(key attribute.Key, value string) int32 {
+	slice := pcommon.NewInt32Slice()
+	m.AppendOptionalString(slice, key, value)
+	return slice.At(0)
+}

@@ -62,8 +62,12 @@ extern u32 vma_vm_file_offset;
 // vma_vm_flags_offset is declared in native_stack_trace.ebpf.c
 extern u32 vma_vm_flags_offset;
 
-// origin_id_sampling is declared in native_stack_trace.ebpf.c
+// origin_id_sampling and cache origin IDs are declared in native_stack_trace.ebpf.c
 extern u16 origin_id_sampling;
+extern u16 origin_id_cache_load;
+extern u16 origin_id_cache_store;
+extern u16 origin_id_cache_l1i;
+extern u16 origin_id_cache_dtlb;
 
 // pid_ns_translation_mode is declared in native_stack_trace.ebpf.c
 extern u8 pid_ns_translation_mode;

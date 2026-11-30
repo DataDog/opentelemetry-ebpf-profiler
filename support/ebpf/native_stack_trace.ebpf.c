@@ -73,6 +73,11 @@ BPF_RODATA_VAR(u32, target_pid_ns_level, 0)
 BPF_RODATA_VAR(PIDNamespaceLayout, pid_namespace_layout, {})
 // origin_id_sampling is set during load time.
 BPF_RODATA_VAR(u16, origin_id_sampling, 0)
+// Cache profiling origin IDs set during load time (0 when disabled).
+BPF_RODATA_VAR(u16, origin_id_cache_load, 0)
+BPF_RODATA_VAR(u16, origin_id_cache_store, 0)
+BPF_RODATA_VAR(u16, origin_id_cache_l1i, 0)
+BPF_RODATA_VAR(u16, origin_id_cache_dtlb, 0)
 
 // Macro to create a map named exe_id_to_X_stack_deltas that is a nested maps with a fileID for the
 // outer map and an array as inner map that holds up to 2^X stack delta entries for the given
@@ -198,8 +203,7 @@ static EBPF_INLINE int unwind_native(struct pt_regs *ctx)
   return -1;
 }
 
-SEC("perf_event/native_tracer_entry")
-int native_tracer_entry(struct bpf_perf_event_data *ctx)
+static EBPF_INLINE int perf_tracer_entry(struct bpf_perf_event_data *ctx, u16 origin)
 {
   u32 pid          = 0;
   u32 tid          = 0;
@@ -214,7 +218,36 @@ int native_tracer_entry(struct bpf_perf_event_data *ctx)
 
   u64 ts = bpf_ktime_get_ns();
 
-  return collect_trace(
-    (struct pt_regs *)&ctx->regs, origin_id_sampling, pid, tid, group_leader, ts, 0);
+  return collect_trace((struct pt_regs *)&ctx->regs, origin, pid, tid, group_leader, ts, 0);
+}
+
+SEC("perf_event/native_tracer_entry")
+int native_tracer_entry(struct bpf_perf_event_data *ctx)
+{
+  return perf_tracer_entry(ctx, origin_id_sampling);
+}
+
+SEC("perf_event/cache_load_entry")
+int cache_load_entry(struct bpf_perf_event_data *ctx)
+{
+  return perf_tracer_entry(ctx, origin_id_cache_load);
+}
+
+SEC("perf_event/cache_store_entry")
+int cache_store_entry(struct bpf_perf_event_data *ctx)
+{
+  return perf_tracer_entry(ctx, origin_id_cache_store);
+}
+
+SEC("perf_event/cache_l1i_entry")
+int cache_l1i_entry(struct bpf_perf_event_data *ctx)
+{
+  return perf_tracer_entry(ctx, origin_id_cache_l1i);
+}
+
+SEC("perf_event/cache_dtlb_entry")
+int cache_dtlb_entry(struct bpf_perf_event_data *ctx)
+{
+  return perf_tracer_entry(ctx, origin_id_cache_dtlb);
 }
 MULTI_USE_FUNC(unwind_native)

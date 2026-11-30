@@ -1,0 +1,1267 @@
+// Copyright The OpenTelemetry Authors
+// SPDX-License-Identifier: Apache-2.0
+
+package tracer // import "go.opentelemetry.io/ebpf-profiler/tracer"
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"slices"
+	"sync"
+	"time"
+
+	cebpf "github.com/cilium/ebpf"
+	"github.com/elastic/go-perf"
+	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/sys/unix"
+
+	"go.opentelemetry.io/ebpf-profiler/internal/log"
+	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
+	"go.opentelemetry.io/ebpf-profiler/times"
+)
+
+const (
+	cachePEBSMmapPages     = 16
+	cachePEBSWakeupEvents  = 1
+	cacheMemLoadsPeriod    = 10_000
+	cacheMemStoresPeriod   = 200_000
+	cacheL1IFreqHz         = 25
+	cacheDTLBFreqHz        = 25
+	cacheMinPEBSBudgetHz   = 50
+	cacheTopdownPollPeriod = 1 * time.Second
+	cacheTHPCacheTTL       = 60 * time.Second
+	cacheTHPPollPeriod     = 1 * time.Second
+	maxTHPCacheEntries     = 4096
+	cacheExpiryTickPeriod  = 50 * time.Millisecond
+	cacheReadErrBackoff    = 10 * time.Millisecond
+	maxConsecutiveReadErrs = 10
+	cacheMaxPEBSPrecise    = 3
+	cacheL1IMaxPrecise     = 2
+	cacheMinPEBSPrecise    = 2
+)
+
+type thpCacheEntry struct {
+	pct       float64
+	ok        bool
+	populated bool
+	lastSeen  time.Time
+	refreshed time.Time
+}
+
+type cachePMUState struct {
+	mu           sync.Mutex
+	caps         PMUCaps
+	events       IceLakeEventSet
+	perfEvents   []*perf.Event
+	topdownGroup []*perf.Event
+	topdown      TopdownSnapshot
+	loadPrecise  int
+	storePrecise int
+	l1iPrecise   int
+	dtlbPrecise  int
+	cancel       context.CancelFunc
+	active       bool
+}
+
+// CacheProfiler manages Intel Ice Lake PMU/PEBS perf events, mmap ring drainers,
+// per-CPU CLOCK_MONOTONIC correlation, and counting-mode topdown polling.
+type CacheProfiler struct {
+	sysfsRoot string
+	procRoot  string
+	stats     *CacheStats
+	corr      *PEBSCorrelator
+	rate      *RateController
+	state     cachePMUState
+	thpMu     sync.Mutex
+	thpCache  map[int]thpCacheEntry
+	wg        sync.WaitGroup
+}
+
+// NewCacheProfiler constructs a CacheProfiler with an ephemeral SipHash-2-4 key.
+func NewCacheProfiler(numCPUs int) (*CacheProfiler, error) {
+	hasher, err := NewLineHasher()
+	if err != nil {
+		return nil, fmt.Errorf("init cache line hasher: %w", err)
+	}
+	stats := &CacheStats{}
+	cp := &CacheProfiler{
+		sysfsRoot: "/sys",
+		procRoot:  "/proc",
+		stats:     stats,
+		corr:      NewPEBSCorrelator(numCPUs, hasher, stats),
+		rate: NewRateController(RateControllerConfig{
+			NumCPUs:            numCPUs,
+			InitialPeriod:      cacheMemLoadsPeriod,
+			InitialLoadPeriod:  cacheMemLoadsPeriod,
+			InitialStorePeriod: cacheMemStoresPeriod,
+			MaxRatePerSec:      defaultMaxPMIRatePerSec,
+			Stats:              stats,
+		}),
+		thpCache: make(map[int]thpCacheEntry),
+	}
+	cp.state.loadPrecise = cacheMaxPEBSPrecise
+	cp.state.storePrecise = cacheMaxPEBSPrecise
+	cp.state.l1iPrecise = cacheL1IMaxPrecise
+	cp.state.dtlbPrecise = cacheMaxPEBSPrecise
+	return cp, nil
+}
+
+// Active reports whether hardware cache PMU profiling is running on this host.
+func (cp *CacheProfiler) Active() bool {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	return cp.state.active
+}
+
+// Stats returns the internal cache-profiling observability counters.
+func (cp *CacheProfiler) Stats() *CacheStats { return cp.stats }
+
+// Correlator returns the bounded per-CPU PEBS correlator.
+func (cp *CacheProfiler) Correlator() *PEBSCorrelator { return cp.corr }
+
+// Rate returns the shared per-CPU adaptive rate controller.
+func (cp *CacheProfiler) Rate() *RateController { return cp.rate }
+
+// EffectivePeriod returns the current active sampling period for op (reflecting backoff).
+func (cp *CacheProfiler) EffectivePeriod(op CacheOp) uint64 {
+	if cp.rate == nil {
+		if op == CacheOpStore {
+			return cacheMemStoresPeriod
+		}
+		return cacheMemLoadsPeriod
+	}
+	return cp.rate.EffectivePeriodForOp(op)
+}
+
+// NegotiatedPreciseIP returns the kernel-accepted precise_ip level for load/store PEBS events.
+func (cp *CacheProfiler) NegotiatedPreciseIP(op CacheOp) int {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	if op == CacheOpStore {
+		return cp.state.storePrecise
+	}
+	return cp.state.loadPrecise
+}
+
+// NegotiatedL1IPreciseIP returns the kernel-accepted precise_ip level for L1I miss events.
+func (cp *CacheProfiler) NegotiatedL1IPreciseIP() int {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	return cp.state.l1iPrecise
+}
+
+// NegotiatedDTLBPreciseIP returns the kernel-accepted precise_ip level for DTLB miss events.
+func (cp *CacheProfiler) NegotiatedDTLBPreciseIP() int {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	return cp.state.dtlbPrecise
+}
+
+// Caps returns the detected CPU PMU capabilities.
+func (cp *CacheProfiler) Caps() PMUCaps {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	return cp.state.caps
+}
+
+// Topdown returns the latest Level-1 Top-Down snapshot.
+func (cp *CacheProfiler) Topdown() TopdownSnapshot {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	return cp.state.topdown
+}
+
+// ResourceAttrsForPID builds Contract 1 Resource-level OTLP attributes (PMU model,
+// Level-1 Top-Down percentages, and cached per-PID THP percentage).
+// It never performs procfs I/O on the hot trace path.
+func (cp *CacheProfiler) ResourceAttrsForPID(pid int) []attribute.KeyValue {
+	cp.state.mu.Lock()
+	caps := cp.state.caps
+	td := cp.state.topdown
+	cp.state.mu.Unlock()
+
+	info := samples.CacheResourceInfo{
+		PMUModel:    caps.Model,
+		MaxPrecise:  int64(caps.MaxPrecise),
+		RetiringPct: td.RetiringPct,
+		BEBoundPct:  td.BEBoundPct,
+		FEBoundPct:  td.FEBoundPct,
+		BadSpecPct:  td.BadSpecPct,
+		HasTopdown:  td.Valid,
+	}
+	if pid > 0 {
+		if pct, ok := cp.cachedTHPPercent(pid); ok {
+			info.AnonHugePagesPc = pct
+			info.HasTHP = true
+		}
+	}
+	return samples.CacheResourceAttrs(info)
+}
+
+func (cp *CacheProfiler) cachedTHPPercent(pid int) (float64, bool) {
+	now := time.Now()
+	cp.thpMu.Lock()
+	defer cp.thpMu.Unlock()
+
+	if cp.thpCache == nil {
+		cp.thpCache = make(map[int]thpCacheEntry)
+	}
+	if entry, ok := cp.thpCache[pid]; ok {
+		entry.lastSeen = now
+		cp.thpCache[pid] = entry
+		if entry.populated {
+			return entry.pct, entry.ok
+		}
+		return 0, false
+	}
+	if len(cp.thpCache) < maxTHPCacheEntries {
+		cp.thpCache[pid] = thpCacheEntry{lastSeen: now}
+	}
+	return 0, false
+}
+
+// RefreshTHPCache evicts stale PIDs and refreshes /proc/<pid>/smaps_rollup for
+// newly seen or >60s old entries outside thpMu.
+func (cp *CacheProfiler) RefreshTHPCache(now time.Time) {
+	var toRefresh []int
+
+	cp.thpMu.Lock()
+	evictBefore := now.Add(-2 * cacheTHPCacheTTL)
+	for pid, entry := range cp.thpCache {
+		if !entry.lastSeen.IsZero() && entry.lastSeen.Before(evictBefore) {
+			delete(cp.thpCache, pid)
+			continue
+		}
+		if !entry.populated || now.Sub(entry.refreshed) >= cacheTHPCacheTTL {
+			toRefresh = append(toRefresh, pid)
+		}
+	}
+	cp.thpMu.Unlock()
+
+	for _, pid := range toRefresh {
+		pct, ok := ReadTHPPercent(cp.procRoot, pid)
+		cp.thpMu.Lock()
+		if entry, exists := cp.thpCache[pid]; exists {
+			entry.pct = pct
+			entry.ok = ok
+			entry.populated = true
+			entry.refreshed = now
+			cp.thpCache[pid] = entry
+		}
+		cp.thpMu.Unlock()
+	}
+}
+
+func (cp *CacheProfiler) startTHPRefresher(ctx context.Context) {
+	cp.wg.Add(1)
+	go func() {
+		defer cp.wg.Done()
+		ticker := time.NewTicker(cacheTHPPollPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				cp.RefreshTHPCache(now)
+			}
+		}
+	}()
+}
+
+// AttachCacheProfiler initializes and attaches Intel Ice Lake PMU/PEBS cache profiling
+// on targetCPUs. Unsupported hosts or setup errors fall back gracefully (log + nil)
+// without affecting CPUClock profiling.
+func (t *Tracer) AttachCacheProfiler(ctx context.Context, targetCPUs []int) error {
+	onlineCPUs, err := onlineCPUsOnce()
+	if err != nil {
+		log.Warnf("cache profiling disabled: failed to get online cpus: %v", err)
+		return nil
+	}
+	if len(targetCPUs) == 0 {
+		targetCPUs = onlineCPUs
+	} else {
+		targetCPUs, err = intersectCPURanges(onlineCPUs, targetCPUs)
+		if err != nil {
+			log.Warnf("cache profiling disabled: failed to intersect target cpus: %v", err)
+			return nil
+		}
+	}
+	if len(targetCPUs) == 0 {
+		log.Warnf("cache profiling disabled: no target CPUs available")
+		return nil
+	}
+	maxCPU := 0
+	for _, id := range targetCPUs {
+		maxCPU = max(maxCPU, id)
+	}
+	cp, err := NewCacheProfiler(maxCPU + 1)
+	if err != nil {
+		log.Warnf("cache profiling disabled: failed to initialize: %v", err)
+		return nil
+	}
+	t.cacheProfiler.Store(cp)
+	if err := cp.AttachWithMatch(ctx, t.ebpfProgs, targetCPUs, t.handleMatchedDeferredTrace, t.handlePEBSFallback); err != nil {
+		log.Warnf("cache profiling disabled: attach failed: %v", err)
+		t.cacheProfiler.Store(nil)
+		return nil
+	}
+	if !cp.Active() {
+		t.cacheProfiler.Store(nil)
+	}
+	return nil
+}
+
+// CacheProfiler returns the active CacheProfiler, or nil when cache profiling is disabled.
+func (t *Tracer) CacheProfiler() *CacheProfiler {
+	return t.cacheProfiler.Load()
+}
+
+func (t *Tracer) dynamicCacheInt64(fallback int64, fn func(*CacheProfiler) int64) func() int64 {
+	return func() int64 {
+		if cp := t.cacheProfiler.Load(); cp != nil {
+			return fn(cp)
+		}
+		return fallback
+	}
+}
+
+func (t *Tracer) bindOriginDynamicMeta(sampleType string, periodFn, preciseFn func() int64) {
+	pt := t.origins.lookupBySampleType(sampleType)
+	if pt == nil {
+		return
+	}
+	if periodFn != nil {
+		pt.PeriodFunc = periodFn
+	}
+	if preciseFn != nil {
+		pt.PreciseIPFunc = preciseFn
+	}
+}
+
+func (t *Tracer) bindCacheOriginMetadata() {
+	if t.origins == nil {
+		return
+	}
+	t.bindOriginDynamicMeta("cache_load_latency",
+		t.dynamicCacheInt64(cacheMemLoadsPeriod, func(cp *CacheProfiler) int64 { return int64(cp.EffectivePeriod(CacheOpLoad)) }),
+		t.dynamicCacheInt64(cacheMaxPEBSPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedPreciseIP(CacheOpLoad)) }),
+	)
+	t.bindOriginDynamicMeta("cache_snoop_hitm",
+		t.dynamicCacheInt64(cacheMemStoresPeriod, func(cp *CacheProfiler) int64 { return int64(cp.EffectivePeriod(CacheOpStore)) }),
+		t.dynamicCacheInt64(cacheMaxPEBSPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedPreciseIP(CacheOpStore)) }),
+	)
+	t.bindOriginDynamicMeta("cache_l1i_misses", nil,
+		t.dynamicCacheInt64(cacheL1IMaxPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedL1IPreciseIP()) }),
+	)
+	t.bindOriginDynamicMeta("cache_dtlb_misses", nil,
+		t.dynamicCacheInt64(cacheMaxPEBSPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedDTLBPreciseIP()) }),
+	)
+}
+
+func isCacheProfileType(pt *samples.TypeMetadata) bool {
+	if pt == nil {
+		return false
+	}
+	switch pt.SampleType {
+	case "cache_load_latency", "cache_snoop_hitm", "cache_l1i_misses", "cache_dtlb_misses":
+		return true
+	default:
+		return false
+	}
+}
+
+func cacheSampleMetaToAttr(meta CacheSampleMeta) *samples.CacheAttrMeta {
+	return &samples.CacheAttrMeta{
+		Level:         meta.Level.String(),
+		Snoop:         meta.Snoop.String(),
+		Op:            meta.Op.String(),
+		LineHash:      FormatLineHash(meta.LineHash),
+		LatencyCycles: int64(meta.LatencyCycles),
+		CPUID:         int64(meta.CPU),
+	}
+}
+
+func extractLeafIP(bpfTrace *libpf.EbpfTrace) uint64 {
+	numKernel := int(bpfTrace.NumKernelFrames)
+	if numKernel > 0 && len(bpfTrace.FrameData) > 0 {
+		return bpfTrace.FrameData[0]
+	}
+	if len(bpfTrace.FrameData) > numKernel {
+		ef := libpf.EbpfFrame(bpfTrace.FrameData[numKernel:])
+		if len(ef) > 0 && !ef.Flags().Error() {
+			return ef.Data()
+		}
+	}
+	return 0
+}
+
+// deferredCacheTrace stores only the compact metadata and used frame slice
+// of an unmatched eBPF trace, avoiding copying the 24 KB FrameDataBuf array (N-5).
+type deferredCacheTrace struct {
+	customLabels     map[libpf.String]libpf.String
+	comm             libpf.Comm
+	frameData        []uint64
+	kTime            int64
+	cpuID            uint32
+	tid              libpf.PID
+	pid              libpf.PID
+	numFrames        uint16
+	numKernelFrames  uint16
+	origin           uint16
+	apmTraceID       libpf.APMTraceID
+	apmTransactionID libpf.APMTransactionID
+	profileType      *samples.TypeMetadata
+}
+
+func newDeferredCacheTrace(src *libpf.EbpfTrace, profileType *samples.TypeMetadata) *deferredCacheTrace {
+	return &deferredCacheTrace{
+		customLabels:     src.CustomLabels,
+		comm:             src.Comm,
+		frameData:        slices.Clone(src.FrameData),
+		kTime:            src.KTime,
+		cpuID:            src.CpuID,
+		tid:              src.TID,
+		pid:              src.PID,
+		numFrames:        src.NumFrames,
+		numKernelFrames:  src.NumKernelFrames,
+		origin:           src.Origin,
+		apmTraceID:       src.APMTraceID,
+		apmTransactionID: src.APMTransactionID,
+		profileType:      profileType,
+	}
+}
+
+func (dt *deferredCacheTrace) toEbpfTrace(value int64) *libpf.EbpfTrace {
+	return &libpf.EbpfTrace{
+		CustomLabels:     dt.customLabels,
+		Comm:             dt.comm,
+		FrameData:        dt.frameData,
+		Value:            value,
+		KTime:            dt.kTime,
+		CpuID:            dt.cpuID,
+		TID:              dt.tid,
+		PID:              dt.pid,
+		NumFrames:        dt.numFrames,
+		NumKernelFrames:  dt.numKernelFrames,
+		Origin:           dt.origin,
+		APMTraceID:       dt.apmTraceID,
+		APMTransactionID: dt.apmTransactionID,
+	}
+}
+
+func cacheSampleValue(sampleType string, meta CacheSampleMeta) int64 {
+	if sampleType == "cache_load_latency" {
+		return max(int64(meta.LatencyCycles), 1)
+	}
+	return 1
+}
+
+// enrichCacheTrace correlates PEBS metadata for cache traces.
+// For non-cache profile types (e.g. CPUClock, OffCPU) it returns (nil, nil, true).
+// For PEBS-backed cache traces whose PEBS record has not arrived yet, it defers the
+// trace in the correlator and returns (nil, nil, false) so no duplicate or fabricated
+// value-1 sample is emitted.
+func (t *Tracer) enrichCacheTrace(
+	bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata,
+) (*samples.CacheAttrMeta, []attribute.KeyValue, bool) {
+	if !isCacheProfileType(profileType) {
+		return nil, nil, true
+	}
+	cp := t.cacheProfiler.Load()
+	if cp == nil {
+		return nil, nil, true
+	}
+
+	var extraRes []attribute.KeyValue
+	if cp.Active() {
+		extraRes = cp.ResourceAttrsForPID(int(bpfTrace.PID))
+	}
+
+	switch profileType.SampleType {
+	case "cache_load_latency", "cache_snoop_hitm":
+		op := CacheOpLoad
+		if profileType.SampleType == "cache_snoop_hitm" {
+			op = CacheOpStore
+		}
+		q := TraceMatchQuery{
+			KtimeNS: uint64(bpfTrace.KTime),
+			LeafIP:  extractLeafIP(bpfTrace),
+			CPU:     bpfTrace.CpuID,
+			PID:     uint32(bpfTrace.PID),
+			TID:     uint32(bpfTrace.TID),
+			Op:      op,
+		}
+		meta, ok := cp.Correlator().MatchTrace(q)
+		if !ok {
+			deferred := newDeferredCacheTrace(bpfTrace, profileType)
+			meta, ok = cp.Correlator().MatchOrDeferTrace(q, deferred)
+			if !ok {
+				return nil, nil, false
+			}
+		}
+		bpfTrace.Value = cacheSampleValue(profileType.SampleType, meta)
+		return cacheSampleMetaToAttr(meta), extraRes, true
+	default:
+		bpfTrace.Value = 1
+		return &samples.CacheAttrMeta{
+			Level: CacheLevelUnknown.String(),
+			Snoop: CacheSnoopNone.String(),
+			Op:    CacheOpLoad.String(),
+			CPUID: int64(bpfTrace.CpuID),
+		}, extraRes, true
+	}
+}
+
+func (t *Tracer) handleMatchedDeferredTrace(mt MatchedTrace) {
+	dt, ok := mt.Payload.(*deferredCacheTrace)
+	if !ok || dt == nil || dt.profileType == nil {
+		return
+	}
+	val := cacheSampleValue(dt.profileType.SampleType, mt.Meta)
+	bpfTrace := dt.toEbpfTrace(val)
+	cacheMeta := cacheSampleMetaToAttr(mt.Meta)
+
+	var extraRes []attribute.KeyValue
+	if cp := t.cacheProfiler.Load(); cp != nil && cp.Active() {
+		extraRes = cp.ResourceAttrsForPID(int(dt.pid))
+	}
+
+	if t.processManager != nil {
+		t.pmTraceMu.Lock()
+		t.processManager.HandleTraceWithCacheMeta(bpfTrace, dt.profileType, cacheMeta, extraRes)
+		t.pmTraceMu.Unlock()
+		return
+	}
+	if t.traceReporter == nil {
+		return
+	}
+	trace := &libpf.Trace{}
+	if ip := extractLeafIP(bpfTrace); ip != 0 {
+		trace.Frames.Append(&libpf.Frame{
+			Type:            libpf.NativeFrame,
+			AddressOrLineno: libpf.AddressOrLineno(ip),
+		})
+	}
+	var resAttrs attribute.Set
+	if len(extraRes) > 0 {
+		resAttrs = attribute.NewSet(extraRes...)
+	}
+	meta := &samples.TraceEventMeta{
+		Timestamp:     libpf.UnixTime64(times.KTime(dt.kTime).UnixNano()),
+		PID:           dt.pid,
+		TID:           dt.tid,
+		CPU:           dt.cpuID,
+		ProfileType:   dt.profileType,
+		CacheMeta:     cacheMeta,
+		Value:         val,
+		ResourceAttrs: resAttrs,
+	}
+	if err := t.traceReporter.ReportTraceEvent(trace, meta); err != nil {
+		log.Errorf("Failed to report deferred cache trace event: %v", err)
+	}
+}
+
+func (t *Tracer) handlePEBSFallback(fb PEBSFallback) {
+	if t.origins == nil || (t.processManager == nil && t.traceReporter == nil) {
+		return
+	}
+	sampleType := "cache_load_latency"
+	val := max(int64(fb.Meta.LatencyCycles), 1)
+	if fb.Meta.Op == CacheOpStore {
+		sampleType = "cache_snoop_hitm"
+		val = 1
+	}
+	profileType := t.origins.lookupBySampleType(sampleType)
+	if profileType == nil {
+		return
+	}
+
+	var extraRes []attribute.KeyValue
+	if cp := t.cacheProfiler.Load(); cp != nil {
+		extraRes = cp.ResourceAttrsForPID(int(fb.PID))
+	}
+	cacheMeta := cacheSampleMetaToAttr(fb.Meta)
+
+	if t.processManager != nil {
+		t.pmTraceMu.Lock()
+		t.processManager.HandleLeafIPTrace(
+			libpf.PID(fb.PID), libpf.PID(fb.TID), fb.KtimeNS, fb.Meta.CPU, fb.IP,
+			profileType, cacheMeta, val, extraRes,
+		)
+		t.pmTraceMu.Unlock()
+		return
+	}
+
+	trace := &libpf.Trace{
+		Frames: make(libpf.Frames, 0, 1),
+	}
+	if fb.IP != 0 {
+		trace.Frames.Append(&libpf.Frame{
+			Type:            libpf.NativeFrame,
+			AddressOrLineno: libpf.AddressOrLineno(fb.IP),
+		})
+	}
+	var resAttrs attribute.Set
+	if len(extraRes) > 0 {
+		resAttrs = attribute.NewSet(extraRes...)
+	}
+	meta := &samples.TraceEventMeta{
+		Timestamp:     libpf.UnixTime64(times.KTime(fb.KtimeNS).UnixNano()),
+		PID:           libpf.PID(fb.PID),
+		TID:           libpf.PID(fb.TID),
+		CPU:           fb.Meta.CPU,
+		ProfileType:   profileType,
+		CacheMeta:     cacheMeta,
+		Value:         val,
+		ResourceAttrs: resAttrs,
+	}
+	if err := t.traceReporter.ReportTraceEvent(trace, meta); err != nil {
+		log.Errorf("Failed to report PEBS fallback trace event: %v", err)
+	}
+}
+
+func registerCacheOriginIDs(coll *cebpf.CollectionSpec, origins *originRegistry) error {
+	cacheOrigins := []struct {
+		varName string
+		meta    *samples.TypeMetadata
+	}{
+		{
+			varName: "origin_id_cache_load",
+			meta: &samples.TypeMetadata{
+				SampleType:   "cache_load_latency",
+				SampleUnit:   "cycles",
+				ReportValues: true,
+				Period:       cacheMemLoadsPeriod,
+				PMUEvent:     "mem-loads (ldlat=30)",
+				PreciseIP:    cacheMaxPEBSPrecise,
+			},
+		},
+		{
+			varName: "origin_id_cache_store",
+			meta: &samples.TypeMetadata{
+				SampleType:   "cache_snoop_hitm",
+				SampleUnit:   "count",
+				ReportValues: true,
+				Period:       cacheMemStoresPeriod,
+				PMUEvent:     "mem-stores",
+				PreciseIP:    cacheMaxPEBSPrecise,
+			},
+		},
+		{
+			varName: "origin_id_cache_l1i",
+			meta: &samples.TypeMetadata{
+				SampleType:   "cache_l1i_misses",
+				SampleUnit:   "count",
+				ReportValues: true,
+				PMUEvent:     "FRONTEND_RETIRED.L1I_MISS",
+				PreciseIP:    cacheL1IMaxPrecise,
+			},
+		},
+		{
+			varName: "origin_id_cache_dtlb",
+			meta: &samples.TypeMetadata{
+				SampleType:   "cache_dtlb_misses",
+				SampleUnit:   "count",
+				ReportValues: true,
+				PMUEvent:     "MEM_INST_RETIRED.STLB_MISS_LOADS",
+				PreciseIP:    cacheMaxPEBSPrecise,
+			},
+		},
+	}
+	for _, co := range cacheOrigins {
+		id, err := origins.Register(co.meta)
+		if err != nil {
+			return err
+		}
+		if variable, ok := coll.Variables[co.varName]; ok {
+			if err := variable.Set(id); err != nil {
+				return fmt.Errorf("failed to set %s: %v", co.varName, err)
+			}
+		}
+	}
+	return nil
+}
+
+func cacheEntrypointProgs(enabled bool) []ProgLoaderHelper {
+	return []ProgLoaderHelper{
+		{Name: "cache_load_entry", NoTailCallTarget: true, Enable: enabled},
+		{Name: "cache_store_entry", NoTailCallTarget: true, Enable: enabled},
+		{Name: "cache_l1i_entry", NoTailCallTarget: true, Enable: enabled},
+		{Name: "cache_dtlb_entry", NoTailCallTarget: true, Enable: enabled},
+	}
+}
+
+type pebsAttachResult struct {
+	loadEvs      []*perf.Event
+	storeEvs     []*perf.Event
+	loadPrecise  int
+	storePrecise int
+}
+
+type freqAttachResult struct {
+	events       []*perf.Event
+	l1iPrecise   int
+	dtlbPrecise  int
+	freqBudgetHz uint64
+}
+
+// Attach opens Ice Lake PMU/PEBS events on targetCPUs and attaches the eBPF entrypoints.
+func (cp *CacheProfiler) Attach(
+	ctx context.Context,
+	ebpfProgs map[string]*cebpf.Program,
+	targetCPUs []int,
+	onFallback func(PEBSFallback),
+) error {
+	return cp.AttachWithMatch(ctx, ebpfProgs, targetCPUs, nil, onFallback)
+}
+
+// AttachWithMatch opens Ice Lake PMU/PEBS events on targetCPUs and starts PEBS readers
+// with both deferred-trace match and leaf-IP fallback callbacks.
+func (cp *CacheProfiler) AttachWithMatch(
+	ctx context.Context,
+	ebpfProgs map[string]*cebpf.Program,
+	targetCPUs []int,
+	onMatched func(MatchedTrace),
+	onFallback func(PEBSFallback),
+) error {
+	caps, ok := cp.probeHostPMU()
+	if !ok {
+		return nil
+	}
+
+	evSet := ResolveIceLakeEvents(cp.sysfsRoot)
+	pebsRes, err := cp.attachPEBSEvents(caps, evSet, ebpfProgs, targetCPUs)
+	if err != nil {
+		log.Warnf("cache profiling disabled: PEBS open failed: %v", err)
+		return nil
+	}
+
+	freqRes := cp.attachFreqEvents(caps, evSet, ebpfProgs, targetCPUs)
+	pebsBudget := uint64(max(int64(defaultMaxPMIRatePerSec)-int64(freqRes.freqBudgetHz), cacheMinPEBSBudgetHz))
+	cp.rate.SetMaxRatePerSec(pebsBudget)
+
+	opened := make([]*perf.Event, 0, len(pebsRes.loadEvs)+len(pebsRes.storeEvs)+len(freqRes.events))
+	opened = append(opened, pebsRes.loadEvs...)
+	opened = append(opened, pebsRes.storeEvs...)
+	opened = append(opened, freqRes.events...)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	cp.activateState(caps, evSet, pebsRes, freqRes, opened, cancel)
+	cp.startWorkers(runCtx, pebsRes.loadEvs, pebsRes.storeEvs, targetCPUs, onMatched, onFallback)
+	log.Infof("cache profiling enabled on %d CPUs (pmu=%s, max_precise=%d, pebs_budget=%d/s/core)",
+		len(targetCPUs), caps.Model, caps.MaxPrecise, pebsBudget)
+	return nil
+}
+
+func (cp *CacheProfiler) probeHostPMU() (PMUCaps, bool) {
+	if runtime.GOARCH != "amd64" {
+		log.Warnf("cache profiling disabled: unsupported architecture %s (requires amd64)", runtime.GOARCH)
+		return PMUCaps{}, false
+	}
+	caps, err := ReadPMUCaps(cp.sysfsRoot)
+	if err != nil || caps.Model == "" || caps.MaxPrecise < cacheMinPEBSPrecise {
+		log.Warnf("cache profiling disabled: unsupported host PMU (caps=%+v, err=%v)", caps, err)
+		return PMUCaps{}, false
+	}
+	return caps, true
+}
+
+func (cp *CacheProfiler) attachPEBSEvents(
+	caps PMUCaps, evSet IceLakeEventSet, progs map[string]*cebpf.Program, cpus []int,
+) (pebsAttachResult, error) {
+	var res pebsAttachResult
+	var loadErr, storeErr error
+
+	res.loadEvs, res.loadPrecise, loadErr = cp.openPEBSEvent(pmuOpenSpec{
+		cpus:       cpus,
+		evSpec:     evSet.MemLoads,
+		period:     cacheMemLoadsPeriod,
+		maxPrecise: min(caps.MaxPrecise, cacheMaxPEBSPrecise),
+		prog:       progs["cache_load_entry"],
+	})
+	if loadErr != nil {
+		log.Warnf("cache profiling: mem-loads PEBS unavailable, continuing: %v", loadErr)
+	}
+
+	res.storeEvs, res.storePrecise, storeErr = cp.openPEBSEvent(pmuOpenSpec{
+		cpus:       cpus,
+		evSpec:     evSet.MemStores,
+		period:     cacheMemStoresPeriod,
+		maxPrecise: min(caps.MaxPrecise, cacheMaxPEBSPrecise),
+		prog:       progs["cache_store_entry"],
+	})
+	if storeErr != nil {
+		log.Warnf("cache profiling: mem-stores PEBS unavailable, continuing with load events: %v", storeErr)
+	}
+
+	if len(res.loadEvs) == 0 && len(res.storeEvs) == 0 {
+		if loadErr != nil {
+			return pebsAttachResult{}, loadErr
+		}
+		return pebsAttachResult{}, storeErr
+	}
+	return res, nil
+}
+
+func (cp *CacheProfiler) attachFreqEvents(
+	caps PMUCaps, evSet IceLakeEventSet, progs map[string]*cebpf.Program, cpus []int,
+) freqAttachResult {
+	res := freqAttachResult{
+		l1iPrecise:  min(caps.MaxPrecise, cacheL1IMaxPrecise),
+		dtlbPrecise: min(caps.MaxPrecise, cacheMaxPEBSPrecise),
+	}
+	if evs, prec, err := cp.openFreqEvent(pmuOpenSpec{
+		cpus: cpus, evSpec: evSet.L1IMiss, period: cacheL1IFreqHz,
+		maxPrecise: min(caps.MaxPrecise, cacheL1IMaxPrecise), prog: progs["cache_l1i_entry"],
+	}); err != nil {
+		log.Warnf("cache profiling: %s unavailable, skipping: %v", evSet.L1IMiss.Name, err)
+	} else {
+		res.events = append(res.events, evs...)
+		res.l1iPrecise = prec
+		res.freqBudgetHz += cacheL1IFreqHz
+	}
+
+	if evs, prec, err := cp.openFreqEvent(pmuOpenSpec{
+		cpus: cpus, evSpec: evSet.DTLBMiss, period: cacheDTLBFreqHz,
+		maxPrecise: min(caps.MaxPrecise, cacheMaxPEBSPrecise), prog: progs["cache_dtlb_entry"],
+	}); err != nil {
+		log.Warnf("cache profiling: %s unavailable, skipping: %v", evSet.DTLBMiss.Name, err)
+	} else {
+		res.events = append(res.events, evs...)
+		res.dtlbPrecise = prec
+		res.freqBudgetHz += cacheDTLBFreqHz
+	}
+	return res
+}
+
+func (cp *CacheProfiler) activateState(
+	caps PMUCaps, evSet IceLakeEventSet, pebsRes pebsAttachResult, freqRes freqAttachResult,
+	opened []*perf.Event, cancel context.CancelFunc,
+) {
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	cp.state.caps = caps
+	cp.state.events = evSet
+	cp.state.perfEvents = opened
+	if len(pebsRes.loadEvs) > 0 {
+		cp.state.loadPrecise = pebsRes.loadPrecise
+	}
+	if len(pebsRes.storeEvs) > 0 {
+		cp.state.storePrecise = pebsRes.storePrecise
+	}
+	cp.state.l1iPrecise = freqRes.l1iPrecise
+	cp.state.dtlbPrecise = freqRes.dtlbPrecise
+	cp.state.cancel = cancel
+	cp.state.active = true
+}
+
+func (cp *CacheProfiler) startWorkers(
+	ctx context.Context, loadEvs, storeEvs []*perf.Event, cpus []int,
+	onMatched func(MatchedTrace), onFallback func(PEBSFallback),
+) {
+	for i, ev := range loadEvs {
+		var cpuID uint32
+		if i < len(cpus) {
+			cpuID = uint32(cpus[i])
+		}
+		cp.startPEBSReader(ctx, pebsReaderSpec{
+			ev: ev, cpu: cpuID, op: CacheOpLoad, rate: cp.rate,
+			onMatched: onMatched, onFallback: onFallback,
+		})
+	}
+	for i, ev := range storeEvs {
+		var cpuID uint32
+		if i < len(cpus) {
+			cpuID = uint32(cpus[i])
+		}
+		cp.startPEBSReader(ctx, pebsReaderSpec{
+			ev: ev, cpu: cpuID, op: CacheOpStore, rate: cp.rate,
+			onMatched: onMatched, onFallback: onFallback,
+		})
+	}
+	cp.startExpiryWorker(ctx, onFallback)
+	cp.startTHPRefresher(ctx)
+	if cp.state.events.HasTopdown && len(cpus) > 0 {
+		cp.startTopdownPoller(ctx, cpus)
+	}
+}
+
+func (cp *CacheProfiler) startExpiryWorker(ctx context.Context, onFallback func(PEBSFallback)) {
+	cp.wg.Add(1)
+	go func() {
+		defer cp.wg.Done()
+		ticker := time.NewTicker(cacheExpiryTickPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				cp.corr.ExpireStale(monoNowNS(), onFallback)
+			}
+		}
+	}()
+}
+
+// Close cancels all worker goroutines, waits for them to exit cleanly before
+// closing/unmapping any perf events, and then releases all PMU FDs.
+func (cp *CacheProfiler) Close() {
+	cp.state.mu.Lock()
+	cancel := cp.state.cancel
+	evs := cp.state.perfEvents
+	td := cp.state.topdownGroup
+	cp.state.cancel = nil
+	cp.state.perfEvents = nil
+	cp.state.topdownGroup = nil
+	cp.state.active = false
+	cp.state.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	cp.wg.Wait()
+	terminatePerfEvents(evs)
+	terminatePerfEvents(td)
+}
+
+type rawPMUConfigurator struct {
+	config uint64
+}
+
+func (r rawPMUConfigurator) Configure(a *perf.Attr) error {
+	a.Type = perf.RawEvent
+	a.Config = r.config
+	return nil
+}
+
+type pmuOpenSpec struct {
+	cpus       []int
+	evSpec     RawPMUEvent
+	period     uint64
+	maxPrecise int
+	prog       *cebpf.Program
+}
+
+type pebsReaderSpec struct {
+	ev           *perf.Event
+	cpu          uint32
+	op           CacheOp
+	rate         *RateController
+	onMatched    func(MatchedTrace)
+	onFallback   func(PEBSFallback)
+	readRecord   func(context.Context) (perf.Record, error)
+	updatePeriod func(uint64) error
+}
+
+var unsupportedPMUErrs = []error{
+	unix.EPERM, unix.EACCES, unix.ENOENT, unix.ENOTSUP, unix.EOPNOTSUPP, unix.EINVAL,
+}
+
+func isUnsupportedPMUErr(err error) bool {
+	for _, target := range unsupportedPMUErrs {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (cp *CacheProfiler) openPEBSEvent(spec pmuOpenSpec) ([]*perf.Event, int, error) {
+	if spec.prog == nil {
+		return nil, 0, fmt.Errorf("missing eBPF program for %s", spec.evSpec.Name)
+	}
+	for prec := spec.maxPrecise; prec >= cacheMinPEBSPrecise; prec-- {
+		attr := buildPEBSAttr(spec.evSpec, spec.period, prec)
+		evs, err := openPerfOnCPUs(attr, spec.cpus, uint32(spec.prog.FD()), cachePEBSMmapPages)
+		if err == nil {
+			return evs, prec, nil
+		}
+		if !isUnsupportedPMUErr(err) {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, fmt.Errorf("unable to open PEBS event %s: %w", spec.evSpec.Name, unix.ENOTSUP)
+}
+
+func buildPEBSAttr(evSpec RawPMUEvent, period uint64, prec int) *perf.Attr {
+	attr := &perf.Attr{
+		Type:    perf.RawEvent,
+		Config:  evSpec.Config,
+		Config1: evSpec.Config1,
+		Sample:  period,
+		ClockID: unix.CLOCK_MONOTONIC,
+		SampleFormat: perf.SampleFormat{
+			IP: true, Tid: true, Time: true, Addr: true,
+			CPU: true, Weight: true, DataSource: true,
+		},
+		Options: perf.Options{
+			PreciseIP:  perf.Skid(prec),
+			UseClockID: true,
+		},
+	}
+	attr.SetWakeupEvents(cachePEBSWakeupEvents)
+	return attr
+}
+
+func (cp *CacheProfiler) openFreqEvent(spec pmuOpenSpec) ([]*perf.Event, int, error) {
+	if spec.prog == nil {
+		return nil, 0, fmt.Errorf("missing eBPF program for %s", spec.evSpec.Name)
+	}
+	var lastErr error
+	for _, prec := range []int{spec.maxPrecise, 0} {
+		attr := &perf.Attr{
+			Type:    perf.RawEvent,
+			Config:  spec.evSpec.Config,
+			Config1: spec.evSpec.Config1,
+			Options: perf.Options{PreciseIP: perf.Skid(prec)},
+		}
+		attr.SetSampleFreq(spec.period)
+		evs, err := openPerfOnCPUs(attr, spec.cpus, uint32(spec.prog.FD()), 0)
+		if err == nil {
+			return evs, prec, nil
+		}
+		lastErr = err
+		if errors.Is(err, unix.EINVAL) {
+			log.Warnf("cache profiling: %s open with precise_ip=%d returned EINVAL: %v",
+				spec.evSpec.Name, prec, err)
+		}
+	}
+	if lastErr == nil {
+		lastErr = unix.ENOTSUP
+	}
+	return nil, 0, fmt.Errorf("unable to open frequency event %s: %w", spec.evSpec.Name, lastErr)
+}
+
+func openPerfOnCPUs(attr *perf.Attr, cpus []int, progFD uint32, mmapPages int) ([]*perf.Event, error) {
+	evs := make([]*perf.Event, 0, len(cpus))
+	for _, cpuID := range cpus {
+		ev, err := perf.Open(attr, perf.AllThreads, cpuID, nil)
+		if err != nil {
+			terminatePerfEvents(evs)
+			return nil, err
+		}
+		if mmapPages > 0 {
+			if err := ev.MapRingNumPages(mmapPages); err != nil {
+				_ = ev.Close()
+				terminatePerfEvents(evs)
+				return nil, err
+			}
+		}
+		if err := ev.SetBPF(progFD); err != nil {
+			_ = ev.Close()
+			terminatePerfEvents(evs)
+			return nil, err
+		}
+		evs = append(evs, ev)
+	}
+	return evs, nil
+}
+
+func (cp *CacheProfiler) startPEBSReader(ctx context.Context, spec pebsReaderSpec) {
+	readFn := spec.readRecord
+	if readFn == nil && spec.ev != nil {
+		readFn = spec.ev.ReadRecord
+	}
+	if readFn == nil {
+		return
+	}
+	cp.wg.Add(1)
+	go func() {
+		defer cp.wg.Done()
+		consecutiveErrs := 0
+		for {
+			rec, err := readFn(ctx)
+			if err != nil {
+				if !shouldContinueAfterReadErr(ctx, err, spec, &consecutiveErrs) {
+					return
+				}
+				continue
+			}
+			consecutiveErrs = 0
+			cp.handlePEBSRecord(rec, spec)
+		}
+	}()
+}
+
+func shouldContinueAfterReadErr(
+	ctx context.Context, err error, spec pebsReaderSpec, consecutiveErrs *int,
+) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+		return true
+	}
+	if errors.Is(err, perf.ErrDisabled) || errors.Is(err, unix.EBADF) {
+		log.Warnf("cache profiling: PEBS reader (cpu=%d, op=%s) stopping: %v", spec.cpu, spec.op, err)
+		return false
+	}
+	*consecutiveErrs++
+	log.Warnf("cache profiling: transient PEBS ReadRecord error (cpu=%d, op=%s, count=%d): %v",
+		spec.cpu, spec.op, *consecutiveErrs, err)
+	if *consecutiveErrs >= maxConsecutiveReadErrs {
+		log.Errorf("cache profiling: PEBS reader (cpu=%d, op=%s) exiting after %d consecutive errors",
+			spec.cpu, spec.op, *consecutiveErrs)
+		return false
+	}
+	timer := time.NewTimer(cacheReadErrBackoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (cp *CacheProfiler) handlePEBSRecord(rec perf.Record, spec pebsReaderSpec) {
+	switch sample := rec.(type) {
+	case *perf.SampleRecord:
+		cp.stats.PMIsReceived.Add(1)
+		cp.corr.InsertPEBSWithMatch(PEBSRecord{
+			KtimeNS: sample.Time, IP: sample.IP, Addr: sample.Addr,
+			DataSrc: uint64(sample.DataSource), Weight: sample.Weight,
+			PID: sample.Pid, TID: sample.Tid, CPU: sample.CPU, Op: spec.op,
+		}, spec.onMatched, spec.onFallback)
+		cp.applyRateBackoff(RateSample{
+			CPU: sample.CPU, NowNS: sample.Time, Count: 1, Op: spec.op,
+		}, spec)
+	case *perf.LostRecord:
+		cp.stats.MmapLostRecords.Add(sample.Lost)
+		cp.applyRateBackoff(RateSample{
+			CPU: spec.cpu, NowNS: monoNowNS(), Count: sample.Lost, Op: spec.op,
+		}, spec)
+	}
+}
+
+func (cp *CacheProfiler) applyRateBackoff(rs RateSample, spec pebsReaderSpec) {
+	if spec.rate == nil {
+		return
+	}
+	nextPeriod, shouldBackoff := spec.rate.CheckBackoff(rs)
+	if !shouldBackoff {
+		return
+	}
+	updateFn := spec.updatePeriod
+	if updateFn == nil && spec.ev != nil {
+		updateFn = spec.ev.UpdatePeriod
+	}
+	if updateFn != nil {
+		if err := updateFn(nextPeriod); err != nil {
+			log.Warnf("cache profiling: failed to update period on CPU %d (op=%s) to %d: %v",
+				rs.CPU, rs.Op, nextPeriod, err)
+			return
+		}
+	}
+	spec.rate.CommitPeriod(rs.CPU, rs.Op, nextPeriod)
+	log.Warnf("cache profiling: CPU %d (op=%s) exceeded rate budget; backed off period to %d",
+		rs.CPU, rs.Op, nextPeriod)
+}
+
+func monoNowNS() uint64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0
+	}
+	return uint64(ts.Nano())
+}
+
+func (cp *CacheProfiler) startTopdownPoller(ctx context.Context, cpus []int) {
+	leaders := make([]*perf.Event, 0, len(cpus))
+	for _, cpuID := range cpus {
+		leader, err := cp.openTopdownGroup(cpuID)
+		if err != nil {
+			log.Debugf("cache profiling: topdown counting group unavailable on CPU %d: %v", cpuID, err)
+			continue
+		}
+		leaders = append(leaders, leader)
+	}
+	if len(leaders) == 0 {
+		log.Warnf("cache profiling: topdown counting group unavailable on all %d CPUs", len(cpus))
+		return
+	}
+	cp.state.mu.Lock()
+	cp.state.topdownGroup = append(cp.state.topdownGroup, leaders...)
+	cp.state.mu.Unlock()
+
+	cp.wg.Add(1)
+	go cp.runTopdownLoop(ctx, leaders)
+}
+
+func (cp *CacheProfiler) openTopdownGroup(cpuID int) (*perf.Event, error) {
+	group := &perf.Group{
+		CountFormat: perf.CountFormat{Enabled: true, Running: true, ID: true},
+	}
+	for _, ev := range []RawPMUEvent{
+		cp.state.events.TopdownSlots,
+		cp.state.events.TopdownRetiring,
+		cp.state.events.TopdownBEBound,
+		cp.state.events.TopdownFEBound,
+		cp.state.events.TopdownBadSpec,
+	} {
+		group.Add(rawPMUConfigurator{config: ev.Config})
+	}
+	return group.Open(perf.AllThreads, cpuID)
+}
+
+func (cp *CacheProfiler) runTopdownLoop(ctx context.Context, leaders []*perf.Event) {
+	defer cp.wg.Done()
+	ticker := time.NewTicker(cacheTopdownPollPeriod)
+	defer ticker.Stop()
+
+	prev := make([][topdownCounterCount]uint64, len(leaders))
+	hasPrev := make([]bool, len(leaders))
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if snap := pollTopdownLeaders(leaders, prev, hasPrev); snap.Valid {
+				cp.state.mu.Lock()
+				cp.state.topdown = snap
+				cp.state.mu.Unlock()
+			}
+		}
+	}
+}
+
+func pollTopdownLeaders(
+	leaders []*perf.Event,
+	prev [][topdownCounterCount]uint64,
+	hasPrev []bool,
+) TopdownSnapshot {
+	var totalDeltas [topdownCounterCount]uint64
+	for i, leader := range leaders {
+		curr, ok := readTopdownCounters(leader)
+		if !ok {
+			continue
+		}
+		if hasPrev[i] && curr[topdownIdxSlots] > prev[i][topdownIdxSlots] {
+			for k := range topdownCounterCount {
+				if curr[k] >= prev[i][k] {
+					totalDeltas[k] += curr[k] - prev[i][k]
+				}
+			}
+		}
+		prev[i] = curr
+		hasPrev[i] = true
+	}
+	var zero [topdownCounterCount]uint64
+	return ComputeTopdownDeltas(zero, totalDeltas)
+}
+
+func readTopdownCounters(leader *perf.Event) ([topdownCounterCount]uint64, bool) {
+	var out [topdownCounterCount]uint64
+	gc, err := leader.ReadGroupCount()
+	if err != nil || len(gc.Values) < topdownCounterCount {
+		return out, false
+	}
+	for i := range topdownCounterCount {
+		out[i] = gc.Values[i].Value
+	}
+	return out, true
+}
