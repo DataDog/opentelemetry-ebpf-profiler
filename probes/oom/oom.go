@@ -94,34 +94,7 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 			return false
 		}
 
-		allocObjects := bucket.Mem.Active.Allocs
-		freeObjects := bucket.Mem.Active.Frees
-		for j := range 3 {
-			allocObjects += bucket.Mem.Future[j].Allocs
-			freeObjects += bucket.Mem.Future[j].Frees
-		}
-
-		sample := samples.SnapshotSample{
-			ResourceKey: samples.ResourceKey{
-				PID: int64(trace.PID),
-			},
-			Frames:        make(libpf.Frames, 0, bucket.Header.Nstk),
-			ContextValues: []uint64{allocObjects, freeObjects, bucket.Header.Size},
-		}
-
-		h.Reset()
-		for x := uint64(0); x < bucket.Header.Nstk; x++ {
-			sample.Frames.Append(&libpf.Frame{
-				Type:            libpf.GoFrame,
-				AddressOrLineno: libpf.AddressOrLineno(bucket.Stk[x]),
-			})
-			_, _ = h.Write(fileIDBytes)
-			n := putUint64(traceBuf[:], bucket.Stk[x])
-			_, _ = h.Write(traceBuf[:n])
-		}
-		sample.TraceHash, _ = libpf.TraceHashFromBytes(h.Sum(traceBuf[:0]))
-
-		entries = append(entries, sample)
+		entries = append(entries, parseBucket(trace.PID, &bucket, h, &traceBuf, fileIDBytes))
 	}
 
 	log.Infof("queued OOM profile for PID %d with %d entries", trace.PID, len(entries))
@@ -130,6 +103,49 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 		Samples:     entries,
 	})
 	return false
+}
+
+func bucketToSample(pid libpf.PID, bucket *support.GoBucket) samples.SnapshotSample {
+	var traceBuf [24]byte
+	return parseBucket(pid, bucket, xxh3.New128(), &traceBuf, libpf.FileID{}.Bytes())
+}
+
+func parseBucket(
+	pid libpf.PID,
+	bucket *support.GoBucket,
+	h *xxh3.Hasher128,
+	traceBuf *[24]byte,
+	fileIDBytes []byte,
+) samples.SnapshotSample {
+	allocObjects := bucket.Mem.Active.Allocs
+	freeObjects := bucket.Mem.Active.Frees
+	for j := range 3 {
+		allocObjects += bucket.Mem.Future[j].Allocs
+		freeObjects += bucket.Mem.Future[j].Frees
+	}
+
+	nstk := min(bucket.Header.Nstk, uint64(len(bucket.Stk)))
+	sample := samples.SnapshotSample{
+		ResourceKey: samples.ResourceKey{
+			PID: int64(pid),
+		},
+		Frames:        make(libpf.Frames, 0, nstk),
+		ContextValues: []uint64{allocObjects, freeObjects, bucket.Header.Size},
+	}
+
+	h.Reset()
+	for x := range nstk {
+		sample.Frames.Append(&libpf.Frame{
+			Type:            libpf.GoFrame,
+			AddressOrLineno: libpf.AddressOrLineno(bucket.Stk[x]),
+		})
+		_, _ = h.Write(fileIDBytes)
+		n := putUint64(traceBuf[:], bucket.Stk[x])
+		_, _ = h.Write(traceBuf[:n])
+	}
+	sample.TraceHash, _ = libpf.TraceHashFromBytes(h.Sum(traceBuf[:0]))
+
+	return sample
 }
 
 func (op *Probe) PostHandleTrace(_ *libpf.Trace) {
