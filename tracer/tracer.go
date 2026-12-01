@@ -1395,13 +1395,15 @@ func (t *Tracer) HandleTrace(bpfTrace *libpf.EbpfTrace) {
 
 	origin := bpfTrace.Origin
 	profileType := t.origins.lookup(origin)
-	cacheMeta, extraResourceAttrs, emit := t.enrichCacheTrace(bpfTrace, profileType)
+	cacheMeta, extraResourceAttrs, extraResourceAttrsGen, emit := t.enrichCacheTrace(bpfTrace, profileType)
 	if !emit {
 		t.tracePool.Put(bpfTrace)
 		return
 	}
 	t.pmTraceMu.Lock()
-	trace := t.processManager.HandleTraceWithCacheMeta(bpfTrace, profileType, cacheMeta, extraResourceAttrs)
+	trace := t.processManager.HandleTraceWithCacheMeta(
+		bpfTrace, profileType, cacheMeta, extraResourceAttrs, extraResourceAttrsGen,
+	)
 	t.pmTraceMu.Unlock()
 	t.tracePool.Put(bpfTrace)
 

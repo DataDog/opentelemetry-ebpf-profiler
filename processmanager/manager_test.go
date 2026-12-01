@@ -424,7 +424,7 @@ func TestHandleLeafIPTraceSymbolizesMapping(t *testing.T) {
 		42, 101, 1_000_000, 3, 0x7f0000001234,
 		&samples.TypeMetadata{SampleType: "cache_load_latency", SampleUnit: "cycles"},
 		&samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 210, CPUID: 3},
-		210, nil,
+		210, nil, 0,
 	)
 
 	require.Len(t, capture.traces, 1)

@@ -17,17 +17,19 @@ type TraceEventMeta struct {
 	// ExtraMeta holds key-value pairs produced by a processmanager.ProcessMetaEnricher.
 	// It is nil when no enricher is configured. Consumers can access this via
 	// SampleAttrProducer.CollectExtraSampleMeta to attach process-level attributes.
-	ExtraMeta      map[libpf.String]string
-	APMServiceName string
-	ResourceAttrs  attribute.Set
-	Timestamp      libpf.UnixTime64
-	CPU            uint32
-	ProfileType    *TypeMetadata
-	CacheMeta      *CacheAttrMeta
-	Value          int64
-	PID, TID       libpf.PID
-	SpanID         libpf.APMSpanID
-	TraceID        libpf.APMTraceID
+	ExtraMeta             map[libpf.String]string
+	APMServiceName        string
+	ResourceAttrs         attribute.Set
+	CacheResourceAttrs    []attribute.KeyValue
+	CacheResourceAttrsGen uint64
+	Timestamp             libpf.UnixTime64
+	CPU                   uint32
+	ProfileType           *TypeMetadata
+	CacheMeta             *CacheAttrMeta
+	Value                 int64
+	PID, TID              libpf.PID
+	SpanID                libpf.APMSpanID
+	TraceID               libpf.APMTraceID
 }
 
 // TraceEvents holds known information about a trace.
@@ -54,7 +56,11 @@ type ResourceToProfiles struct {
 	// samples arrive lets a late-detected process context apply to the whole
 	// reporting period. The latest value always wins, an empty one included,
 	// so a cleared context drops attribution instead of leaving it stale.
-	ResourceAttrs attribute.Set
+	ResourceAttrs         attribute.Set
+	BaseResourceAttrs     attribute.Set
+	CacheResourceAttrs    []attribute.KeyValue
+	CacheResourceAttrsGen uint64
+	HasCacheResourceAttrs bool
 
 	// Events holds the actual profiling information.
 	Events map[*TypeMetadata]SampleToEvents

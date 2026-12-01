@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,7 +106,7 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 		procRoot:  procRoot,
 		stats:     stats,
 		corr:      NewPEBSCorrelator(8, hasher, stats),
-		thpCache:  make(map[int]thpCacheEntry),
+		thpCache:  make(map[int]*thpCacheEntry),
 	}
 	cp.state.caps = PMUCaps{Model: "icelake", MaxPrecise: 3}
 	cp.state.topdown = TopdownSnapshot{
@@ -141,7 +142,7 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 			PID: 42, TID: 101, CpuID: cpu, KTime: ktime, Origin: origin, Value: 0,
 			NumKernelFrames: 1, FrameData: []uint64{ip},
 		}
-		cacheMeta, extraRes, emit := trc.enrichCacheTrace(bpfTrace, pt)
+		cacheMeta, extraRes, extraGen, emit := trc.enrichCacheTrace(bpfTrace, pt)
 		require.True(t, emit)
 		require.NotNil(t, cacheMeta)
 		require.NotZero(t, bpfTrace.Value, "sample value must never be 0 for %s", pt.SampleType)
@@ -149,14 +150,15 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 		trace := &libpf.Trace{}
 		trace.Frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: libpf.AddressOrLineno(ip)})
 		meta := &samples.TraceEventMeta{
-			Timestamp:     libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
-			PID:           bpfTrace.PID,
-			TID:           bpfTrace.TID,
-			CPU:           bpfTrace.CpuID,
-			ProfileType:   pt,
-			CacheMeta:     cacheMeta,
-			Value:         bpfTrace.Value,
-			ResourceAttrs: attribute.NewSet(extraRes...),
+			Timestamp:             libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
+			PID:                   bpfTrace.PID,
+			TID:                   bpfTrace.TID,
+			CPU:                   bpfTrace.CpuID,
+			ProfileType:           pt,
+			CacheMeta:             cacheMeta,
+			Value:                 bpfTrace.Value,
+			CacheResourceAttrs:    extraRes,
+			CacheResourceAttrsGen: extraGen,
 		}
 		require.NoError(t, rep.ReportTraceEvent(trace, meta))
 	}
@@ -276,7 +278,7 @@ func TestHandlePEBSRecordPerCPUPeriodUpdate(t *testing.T) {
 			Time: ts, IP: 0x401000, Addr: 0x1000, Weight: 50, Pid: 10, Tid: 10, CPU: 1,
 		}, failSpec)
 	}
-	assert.Equal(t, uint64(10_000), cp.rate.CurrentPeriodForOp(1, CacheOpLoad))
+	assert.Equal(t, uint64(cacheMemLoadsPeriod), cp.rate.CurrentPeriodForOp(1, CacheOpLoad))
 	assert.Equal(t, uint64(0), cp.stats.BackoffEvents.Load())
 
 	// 2. Successful UpdatePeriod ioctl commits backoff on CPU 2 only.
@@ -299,9 +301,9 @@ func TestHandlePEBSRecordPerCPUPeriodUpdate(t *testing.T) {
 			Time: ts, IP: 0x401000, Addr: 0x1000, Weight: 50, Pid: 10, Tid: 10, CPU: 2,
 		}, spec)
 	}
-	require.Equal(t, []uint64{20_000}, updatedPeriods)
-	assert.Equal(t, uint64(20_000), cp.rate.CurrentPeriodForOp(2, CacheOpLoad))
-	assert.Equal(t, uint64(10_000), cp.rate.CurrentPeriodForOp(0, CacheOpLoad))
+	require.Equal(t, []uint64{2 * cacheMemLoadsPeriod}, updatedPeriods)
+	assert.Equal(t, uint64(2*cacheMemLoadsPeriod), cp.rate.CurrentPeriodForOp(2, CacheOpLoad))
+	assert.Equal(t, uint64(cacheMemLoadsPeriod), cp.rate.CurrentPeriodForOp(0, CacheOpLoad))
 	assert.Equal(t, uint64(1), cp.stats.BackoffEvents.Load())
 
 	// 3. LostRecord increments MmapLostRecords and counts toward rate budget (F-6).
@@ -364,7 +366,7 @@ func TestCachePipelineTraceFirstNoDuplicate(t *testing.T) {
 		PID: 77, TID: 88, CpuID: 2, KTime: 10_000_000, Origin: loadOrigin,
 		NumKernelFrames: 1, FrameData: []uint64{0x405555},
 	}
-	meta, res, emit := trc.enrichCacheTrace(bpfTrace, loadType)
+	meta, res, _, emit := trc.enrichCacheTrace(bpfTrace, loadType)
 	assert.False(t, emit, "unmatched PEBS trace must be deferred, not emitted with fake value 1")
 	assert.Nil(t, meta)
 	assert.Nil(t, res)
@@ -404,7 +406,7 @@ func TestEnrichCacheTraceSkipsNonCacheTypes(t *testing.T) {
 
 	cpuType := &samples.TypeMetadata{SampleType: "samples", SampleUnit: "count"}
 	bpfTrace := &libpf.EbpfTrace{PID: 42, TID: 42, CpuID: 0, KTime: 1_000_000}
-	meta, extraRes, emit := trc.enrichCacheTrace(bpfTrace, cpuType)
+	meta, extraRes, _, emit := trc.enrichCacheTrace(bpfTrace, cpuType)
 	assert.True(t, emit)
 	assert.Nil(t, meta)
 	assert.Nil(t, extraRes, "non-cache traces must not receive cache resource attributes")
@@ -532,14 +534,14 @@ func TestCacheResourceAttrsDoNotFlapOnCPUClockTrace(t *testing.T) {
 
 	// 1. Report cache trace with cache.* resource attrs.
 	require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
-		Timestamp:     1_000_000,
-		PID:           42,
-		TID:           101,
-		CPU:           0,
-		ProfileType:   loadType,
-		CacheMeta:     &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
-		Value:         180,
-		ResourceAttrs: cacheRes,
+		Timestamp:          1_000_000,
+		PID:                42,
+		TID:                101,
+		CPU:                0,
+		ProfileType:        loadType,
+		CacheMeta:          &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
+		Value:              180,
+		CacheResourceAttrs: cacheRes.ToSlice(),
 	}))
 
 	// 2. Report non-cache CPUClock trace for the SAME PID without cache.* attrs.
@@ -574,4 +576,290 @@ func TestBuildPEBSAttrSetsWakeupEvents(t *testing.T) {
 	assert.Equal(t, uint32(cachePEBSWakeupEvents), attr.Wakeup)
 	assert.False(t, attr.Options.Watermark)
 	assert.True(t, attr.SampleFormat.Callchain)
+}
+
+func TestCacheResourceAttrsPreservedOnClearedBaseContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	next := &captureProfilesConsumer{ch: make(chan pprofile.Profiles, 4)}
+	rep, err := reporter.NewCollector(&reporter.Config{
+		Name:                "ebpf-profiler-test",
+		Version:             "0.1",
+		ReportInterval:      20 * time.Millisecond,
+		SamplesPerSecond:    20,
+		ExtraSampleAttrProd: &samples.CacheSampleAttrProducer{},
+	}, next)
+	require.NoError(t, err)
+	require.NoError(t, rep.Start(ctx))
+	defer rep.Stop()
+
+	loadType := &samples.TypeMetadata{
+		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
+	}
+	cpuType := &samples.TypeMetadata{
+		SampleType: "samples", SampleUnit: "count", PeriodType: "cpu", PeriodUnit: "nanoseconds",
+	}
+
+	trace := &libpf.Trace{}
+	trace.Frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x401000})
+
+	cacheAttrs := samples.CacheResourceAttrs(samples.CacheResourceInfo{
+		PMUModel: "icelake", MaxPrecise: 3, BEBoundPct: 42.0, HasTopdown: true,
+	})
+
+	// 1. Report cache trace with both base service.name and cache.* attrs.
+	require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+		Timestamp:             1_000_000,
+		PID:                   42,
+		TID:                   101,
+		CPU:                   0,
+		ProfileType:           loadType,
+		CacheMeta:             &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
+		Value:                 180,
+		ResourceAttrs:         attribute.NewSet(attribute.String("service.name", "old-app")),
+		CacheResourceAttrs:    cacheAttrs,
+		CacheResourceAttrsGen: 1,
+	}))
+
+	// 2. Clear base process context (empty ResourceAttrs) -> old base attr must be
+	// dropped while cache.* attrs remain preserved.
+	require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+		Timestamp:     2_000_000,
+		PID:           42,
+		TID:           101,
+		CPU:           0,
+		ProfileType:   cpuType,
+		Value:         1,
+		ResourceAttrs: attribute.Set{},
+	}))
+
+	var profiles pprofile.Profiles
+	select {
+	case profiles = <-next.ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OTLP profiles")
+	}
+
+	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
+	pmuModel, ok := rAttrs.Get("cache.pmu.model")
+	require.True(t, ok, "cleared base context must preserve cache.pmu.model")
+	assert.Equal(t, "icelake", pmuModel.Str())
+	_, hasOldSvc := rAttrs.Get("service.name")
+	assert.False(t, hasOldSvc, "cleared base context must drop stale service.name")
+}
+
+func TestCacheResourceAttrsRefreshMidWindowOnGenChange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	procRoot := t.TempDir()
+	pidDir := filepath.Join(procRoot, "42")
+	require.NoError(t, os.MkdirAll(pidDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pidDir, "smaps_rollup"),
+		[]byte("Rss:               20000 kB\nAnonHugePages:      5000 kB\n"), 0o600))
+
+	cp, err := NewCacheProfiler(2)
+	require.NoError(t, err)
+	cp.procRoot = procRoot
+	cp.state.mu.Lock()
+	cp.state.caps = PMUCaps{Model: "icelake", MaxPrecise: 3}
+	cp.state.active = true
+	cp.publishHostSnapshotLocked()
+	cp.state.mu.Unlock()
+
+	next := &captureProfilesConsumer{ch: make(chan pprofile.Profiles, 4)}
+	rep, err := reporter.NewCollector(&reporter.Config{
+		Name:                "ebpf-profiler-test",
+		Version:             "0.1",
+		ReportInterval:      40 * time.Millisecond,
+		SamplesPerSecond:    20,
+		ExtraSampleAttrProd: &samples.CacheSampleAttrProducer{},
+	}, next)
+	require.NoError(t, err)
+	require.NoError(t, rep.Start(ctx))
+	defer rep.Stop()
+
+	loadType := &samples.TypeMetadata{
+		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
+	}
+	trace := &libpf.Trace{}
+	trace.Frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x401000})
+
+	// 1. First trace before THP & topdown are populated.
+	attrs1, gen1 := cp.ResourceAttrsWithGenForPID(42)
+	require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+		Timestamp:             1_000_000,
+		PID:                   42,
+		TID:                   101,
+		CPU:                   0,
+		ProfileType:           loadType,
+		CacheMeta:             &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
+		Value:                 180,
+		CacheResourceAttrs:    attrs1,
+		CacheResourceAttrsGen: gen1,
+	}))
+
+	// 2. THP refreshes and topdown ticks mid-window -> generation advances.
+	cp.RefreshTHPCache(time.Now())
+	cp.state.mu.Lock()
+	cp.state.topdown = TopdownSnapshot{RetiringPct: 30, BEBoundPct: 45, FEBoundPct: 15, BadSpecPct: 10, Valid: true}
+	cp.publishHostSnapshotLocked()
+	cp.state.mu.Unlock()
+
+	attrs2, gen2 := cp.ResourceAttrsWithGenForPID(42)
+	require.NotEqual(t, gen1, gen2, "generation must advance when THP/topdown refreshes")
+
+	require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+		Timestamp:             2_000_000,
+		PID:                   42,
+		TID:                   101,
+		CPU:                   0,
+		ProfileType:           loadType,
+		CacheMeta:             &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 190, CPUID: 0},
+		Value:                 190,
+		CacheResourceAttrs:    attrs2,
+		CacheResourceAttrsGen: gen2,
+	}))
+
+	var profiles pprofile.Profiles
+	select {
+	case profiles = <-next.ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OTLP profiles")
+	}
+
+	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
+	thp, ok := rAttrs.Get("cache.thp.anon_hugepages_pct")
+	require.True(t, ok, "THP attr must update mid-window after refresh")
+	assert.InDelta(t, 25.0, thp.Double(), 0.01)
+	be, ok := rAttrs.Get("cache.topdown.be_bound_pct")
+	require.True(t, ok, "topdown attr must update mid-window after tick")
+	assert.InDelta(t, 45.0, be.Double(), 0.01)
+}
+
+func TestRefreshTHPCacheCapsPerTickAndEvictsAll(t *testing.T) {
+	procRoot := t.TempDir()
+	cp, err := NewCacheProfiler(2)
+	require.NoError(t, err)
+	cp.procRoot = procRoot
+
+	const totalNew = 50
+	const totalStale = 5
+	for pid := 1; pid <= totalNew; pid++ {
+		pidDir := filepath.Join(procRoot, strconv.Itoa(pid))
+		require.NoError(t, os.MkdirAll(pidDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(pidDir, "smaps_rollup"),
+			[]byte("Rss:               10000 kB\nAnonHugePages:      1000 kB\n"), 0o600))
+		cp.cachedTHPPercent(pid)
+	}
+	staleTime := time.Now().Add(-3 * cacheTHPCacheTTL).UnixNano()
+	cp.thpMu.Lock()
+	for pid := 1000; pid < 1000+totalStale; pid++ {
+		e := &thpCacheEntry{}
+		e.lastSeenUnix.Store(staleTime)
+		cp.thpCache[pid] = e
+	}
+	cp.thpMu.Unlock()
+
+	now := time.Now()
+	cp.RefreshTHPCache(now)
+
+	populated := 0
+	cp.thpMu.RLock()
+	for pid := 1000; pid < 1000+totalStale; pid++ {
+		_, exists := cp.thpCache[pid]
+		assert.False(t, exists, "stale PID %d must be evicted even when refresh cap is hit", pid)
+	}
+	for pid := 1; pid <= totalNew; pid++ {
+		if e := cp.thpCache[pid]; e != nil {
+			if s := e.snap.Load(); s != nil && s.populated {
+				populated++
+			}
+		}
+	}
+	cp.thpMu.RUnlock()
+	assert.Equal(t, maxTHPRefreshesPerTick, populated, "first tick must cap refreshes to maxTHPRefreshesPerTick")
+
+	// Second tick refreshes the remaining PIDs.
+	cp.RefreshTHPCache(now.Add(cacheTHPPollPeriod))
+	populated = 0
+	cp.thpMu.RLock()
+	for pid := 1; pid <= totalNew; pid++ {
+		if e := cp.thpCache[pid]; e != nil {
+			if s := e.snap.Load(); s != nil && s.populated {
+				populated++
+			}
+		}
+	}
+	cp.thpMu.RUnlock()
+	assert.Equal(t, totalNew, populated, "second tick must refresh remaining PIDs")
+}
+
+func TestMatchOrDeferTraceLazySkipsFactoryOnMatch(t *testing.T) {
+	hasher, err := NewLineHasher()
+	require.NoError(t, err)
+	corr := NewPEBSCorrelator(2, hasher, &CacheStats{})
+
+	dramRaw := uint64((perfMemOpLoad << perfMemOpShift) | (perfMemLvlLocRAM << perfMemLvlShift) | (perfMemSnoopHITM << perfMemSnoopShift))
+	corr.InsertPEBS(PEBSRecord{
+		KtimeNS: 1_000_000, IP: 0x401000, Addr: 0x1000, DataSrc: dramRaw, Weight: 120,
+		PID: 42, TID: 42, CPU: 1, Op: CacheOpLoad,
+	}, nil)
+
+	factoryCalls := 0
+	meta, ok := corr.MatchOrDeferTraceLazy(TraceMatchQuery{
+		CPU: 1, PID: 42, TID: 42, KtimeNS: 1_010_000, LeafIP: 0x401000, Op: CacheOpLoad,
+	}, func() any {
+		factoryCalls++
+		return "should-not-be-built"
+	})
+	require.True(t, ok)
+	assert.Equal(t, uint32(120), meta.LatencyCycles)
+	assert.Zero(t, factoryCalls, "payload factory must not run when PEBS record already matches")
+
+	// Unmatched query invokes factory once and buffers the trace.
+	_, ok = corr.MatchOrDeferTraceLazy(TraceMatchQuery{
+		CPU: 1, PID: 42, TID: 42, KtimeNS: 2_000_000, LeafIP: 0x402000, Op: CacheOpLoad,
+	}, func() any {
+		factoryCalls++
+		return "deferred-payload"
+	})
+	assert.False(t, ok)
+	assert.Equal(t, 1, factoryCalls)
+}
+
+func TestResourceAttrsWithGenForPIDZeroAllocSteadyState(t *testing.T) {
+	procRoot := t.TempDir()
+	pidDir := filepath.Join(procRoot, "42")
+	require.NoError(t, os.MkdirAll(pidDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(pidDir, "smaps_rollup"),
+		[]byte("Rss:               20000 kB\nAnonHugePages:      2000 kB\n"), 0o600))
+
+	cp, err := NewCacheProfiler(2)
+	require.NoError(t, err)
+	cp.procRoot = procRoot
+	cp.state.mu.Lock()
+	cp.state.caps = PMUCaps{Model: "icelake", MaxPrecise: 3}
+	cp.state.topdown = TopdownSnapshot{RetiringPct: 25, BEBoundPct: 40, FEBoundPct: 20, BadSpecPct: 15, Valid: true}
+	cp.state.active = true
+	cp.publishHostSnapshotLocked()
+	cp.state.mu.Unlock()
+
+	// Warm PID entry and THP snapshot.
+	_, _ = cp.ResourceAttrsWithGenForPID(42)
+	cp.RefreshTHPCache(time.Now())
+	attrs, gen := cp.ResourceAttrsWithGenForPID(42)
+	require.Len(t, attrs, 7)
+	require.NotZero(t, gen)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		a, g := cp.ResourceAttrsWithGenForPID(42)
+		if len(a) != 7 || g != gen {
+			t.Fatal("unexpected snapshot change")
+		}
+	})
+	assert.Zero(t, allocs, "steady-state ResourceAttrsWithGenForPID must perform 0 heap allocations")
 }

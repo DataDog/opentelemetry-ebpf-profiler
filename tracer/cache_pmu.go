@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	cebpf "github.com/cilium/ebpf"
@@ -24,17 +25,22 @@ import (
 )
 
 const (
+	// PEBS records with PERF_SAMPLE_CALLCHAIN are ~232-392 B (72 B header+fields + 20-40 frames).
+	// 8 data pages (32 KiB) hold ~80-135 records (>5x wakeup=16, preventing PERF_RECORD_LOST).
+	// Wakeup at 16 events drains within 320 ms even at cacheMinPEBSBudgetHz (50 Hz),
+	// staying under the 500 ms PEBS correlator expiry (pebsExpiryNS).
 	cachePEBSMmapPages     = 16
-	cachePEBSWakeupEvents  = 64
+	cachePEBSWakeupEvents  = 1
 	cacheMemLoadsPeriod    = 500_000
 	cacheMemStoresPeriod   = 5_000_000
 	cacheL1IFreqHz         = 5
 	cacheDTLBFreqHz        = 5
 	cacheMinPEBSBudgetHz   = 50
 	cacheTopdownPollPeriod = 1 * time.Second
-	cacheTHPCacheTTL       = 60 * time.Second
-	cacheTHPPollPeriod     = 1 * time.Second
+	cacheTHPCacheTTL       = 5 * time.Minute
+	cacheTHPPollPeriod     = 30 * time.Second
 	maxTHPCacheEntries     = 4096
+	maxTHPRefreshesPerTick = 32
 	cacheExpiryTickPeriod  = 250 * time.Millisecond
 	cacheReadErrBackoff    = 10 * time.Millisecond
 	maxConsecutiveReadErrs = 10
@@ -43,12 +49,31 @@ const (
 	cacheMinPEBSPrecise    = 2
 )
 
-type thpCacheEntry struct {
+type hostCacheSnapshot struct {
+	attrs []attribute.KeyValue
+	gen   uint64
+}
+
+type thpSnapshot struct {
 	pct       float64
 	ok        bool
 	populated bool
-	lastSeen  time.Time
-	refreshed time.Time
+	attr      attribute.KeyValue
+	gen       uint64
+}
+
+type pidCacheAttrsSnapshot struct {
+	hostGen uint64
+	thpGen  uint64
+	gen     uint64
+	attrs   []attribute.KeyValue
+}
+
+type thpCacheEntry struct {
+	lastSeenUnix atomic.Int64
+	snap         atomic.Pointer[thpSnapshot]
+	cachedAttrs  atomic.Pointer[pidCacheAttrsSnapshot]
+	refreshed    time.Time
 }
 
 type cachePMUState struct {
@@ -69,15 +94,18 @@ type cachePMUState struct {
 // CacheProfiler manages Intel Ice Lake PMU/PEBS perf events, mmap ring drainers,
 // per-CPU CLOCK_MONOTONIC correlation, and counting-mode topdown polling.
 type CacheProfiler struct {
-	sysfsRoot string
-	procRoot  string
-	stats     *CacheStats
-	corr      *PEBSCorrelator
-	rate      *RateController
-	state     cachePMUState
-	thpMu     sync.Mutex
-	thpCache  map[int]thpCacheEntry
-	wg        sync.WaitGroup
+	sysfsRoot    string
+	procRoot     string
+	stats        *CacheStats
+	corr         *PEBSCorrelator
+	rate         *RateController
+	state        cachePMUState
+	attrGen      atomic.Uint64
+	hostSnap     atomic.Pointer[hostCacheSnapshot]
+	thpMu        sync.RWMutex
+	thpCache     map[int]*thpCacheEntry
+	thpCapWarned atomic.Bool
+	wg           sync.WaitGroup
 }
 
 // NewCacheProfiler constructs a CacheProfiler with an ephemeral SipHash-2-4 key.
@@ -100,7 +128,7 @@ func NewCacheProfiler(numCPUs int) (*CacheProfiler, error) {
 			MaxRatePerSec:      defaultMaxPMIRatePerSec,
 			Stats:              stats,
 		}),
-		thpCache: make(map[int]thpCacheEntry),
+		thpCache: make(map[int]*thpCacheEntry),
 	}
 	cp.state.loadPrecise = cacheMaxPEBSPrecise
 	cp.state.storePrecise = cacheMaxPEBSPrecise
@@ -174,68 +202,139 @@ func (cp *CacheProfiler) Topdown() TopdownSnapshot {
 	return cp.state.topdown
 }
 
-// ResourceAttrsForPID builds Contract 1 Resource-level OTLP attributes (PMU model,
-// Level-1 Top-Down percentages, and cached per-PID THP percentage).
-// It never performs procfs I/O on the hot trace path.
-func (cp *CacheProfiler) ResourceAttrsForPID(pid int) []attribute.KeyValue {
-	cp.state.mu.Lock()
-	caps := cp.state.caps
-	td := cp.state.topdown
-	cp.state.mu.Unlock()
-
+func (cp *CacheProfiler) publishHostSnapshotLocked() *hostCacheSnapshot {
 	info := samples.CacheResourceInfo{
-		PMUModel:    caps.Model,
-		MaxPrecise:  int64(caps.MaxPrecise),
-		RetiringPct: td.RetiringPct,
-		BEBoundPct:  td.BEBoundPct,
-		FEBoundPct:  td.FEBoundPct,
-		BadSpecPct:  td.BadSpecPct,
-		HasTopdown:  td.Valid,
+		PMUModel:    cp.state.caps.Model,
+		MaxPrecise:  int64(cp.state.caps.MaxPrecise),
+		RetiringPct: cp.state.topdown.RetiringPct,
+		BEBoundPct:  cp.state.topdown.BEBoundPct,
+		FEBoundPct:  cp.state.topdown.FEBoundPct,
+		BadSpecPct:  cp.state.topdown.BadSpecPct,
+		HasTopdown:  cp.state.topdown.Valid,
 	}
-	if pid > 0 {
-		if pct, ok := cp.cachedTHPPercent(pid); ok {
-			info.AnonHugePagesPc = pct
-			info.HasTHP = true
+	snap := &hostCacheSnapshot{
+		attrs: samples.CacheResourceAttrs(info),
+		gen:   cp.attrGen.Add(1),
+	}
+	cp.hostSnap.Store(snap)
+	return snap
+}
+
+func (cp *CacheProfiler) loadHostSnapshot() *hostCacheSnapshot {
+	if snap := cp.hostSnap.Load(); snap != nil {
+		return snap
+	}
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	if snap := cp.hostSnap.Load(); snap != nil {
+		return snap
+	}
+	return cp.publishHostSnapshotLocked()
+}
+
+// ResourceAttrsForPID returns Contract 1 Resource-level OTLP attributes (PMU model,
+// Level-1 Top-Down percentages, and cached per-PID THP percentage).
+// The returned slice is an immutable snapshot and must not be mutated by callers.
+func (cp *CacheProfiler) ResourceAttrsForPID(pid int) []attribute.KeyValue {
+	attrs, _ := cp.ResourceAttrsWithGenForPID(pid)
+	return attrs
+}
+
+// ResourceAttrsWithGenForPID returns an immutable slice of Contract 1 Resource-level
+// OTLP attributes for pid together with a monotonic generation counter that advances
+// whenever host topdown or this PID's THP attributes change. Steady-state calls perform
+// zero heap allocations, zero map writes, and no procfs I/O.
+func (cp *CacheProfiler) ResourceAttrsWithGenForPID(pid int) ([]attribute.KeyValue, uint64) {
+	host := cp.loadHostSnapshot()
+	if pid <= 0 {
+		return host.attrs, host.gen
+	}
+	entry := cp.touchTHPEntry(pid)
+	if entry == nil {
+		return host.attrs, host.gen
+	}
+	thp := entry.snap.Load()
+	if thp == nil || !thp.populated || !thp.ok {
+		return host.attrs, host.gen
+	}
+	if cached := entry.cachedAttrs.Load(); cached != nil &&
+		cached.hostGen == host.gen && cached.thpGen == thp.gen {
+		return cached.attrs, cached.gen
+	}
+	attrs := make([]attribute.KeyValue, 0, len(host.attrs)+1)
+	attrs = append(attrs, host.attrs...)
+	attrs = append(attrs, thp.attr)
+	snap := &pidCacheAttrsSnapshot{
+		hostGen: host.gen,
+		thpGen:  thp.gen,
+		gen:     cp.attrGen.Add(1),
+		attrs:   attrs,
+	}
+	entry.cachedAttrs.Store(snap)
+	return snap.attrs, snap.gen
+}
+
+func (cp *CacheProfiler) touchTHPEntry(pid int) *thpCacheEntry {
+	nowUnix := time.Now().UnixNano()
+	cp.thpMu.RLock()
+	entry := cp.thpCache[pid]
+	cp.thpMu.RUnlock()
+	if entry != nil {
+		entry.lastSeenUnix.Store(nowUnix)
+		return entry
+	}
+
+	cp.thpMu.Lock()
+	defer cp.thpMu.Unlock()
+	if cp.thpCache == nil {
+		cp.thpCache = make(map[int]*thpCacheEntry)
+	}
+	if entry = cp.thpCache[pid]; entry != nil {
+		entry.lastSeenUnix.Store(nowUnix)
+		return entry
+	}
+	if len(cp.thpCache) >= maxTHPCacheEntries {
+		if cp.thpCapWarned.CompareAndSwap(false, true) {
+			log.Warnf("cache profiling: THP cache reached cap (%d PIDs); new PIDs will omit THP attrs until stale entries evict", maxTHPCacheEntries)
 		}
+		return nil
 	}
-	return samples.CacheResourceAttrs(info)
+	entry = &thpCacheEntry{}
+	entry.lastSeenUnix.Store(nowUnix)
+	cp.thpCache[pid] = entry
+	return entry
 }
 
 func (cp *CacheProfiler) cachedTHPPercent(pid int) (float64, bool) {
-	now := time.Now()
-	cp.thpMu.Lock()
-	defer cp.thpMu.Unlock()
-
-	if cp.thpCache == nil {
-		cp.thpCache = make(map[int]thpCacheEntry)
-	}
-	if entry, ok := cp.thpCache[pid]; ok {
-		entry.lastSeen = now
-		cp.thpCache[pid] = entry
-		if entry.populated {
-			return entry.pct, entry.ok
-		}
+	entry := cp.touchTHPEntry(pid)
+	if entry == nil {
 		return 0, false
 	}
-	if len(cp.thpCache) < maxTHPCacheEntries {
-		cp.thpCache[pid] = thpCacheEntry{lastSeen: now}
+	if thp := entry.snap.Load(); thp != nil && thp.populated {
+		return thp.pct, thp.ok
 	}
 	return 0, false
 }
 
 // RefreshTHPCache evicts stale PIDs and refreshes /proc/<pid>/smaps_rollup for
-// newly seen or >60s old entries outside thpMu.
+// up to maxTHPRefreshesPerTick newly seen or expired entries outside thpMu so
+// PID bursts do not spike mmap_lock contention across target processes.
 func (cp *CacheProfiler) RefreshTHPCache(now time.Time) {
-	var toRefresh []int
+	toRefresh := make([]int, 0, maxTHPRefreshesPerTick)
 
 	cp.thpMu.Lock()
-	evictBefore := now.Add(-2 * cacheTHPCacheTTL)
+	evictBeforeUnix := now.Add(-2 * cacheTHPCacheTTL).UnixNano()
 	for pid, entry := range cp.thpCache {
-		if !entry.lastSeen.IsZero() && entry.lastSeen.Before(evictBefore) {
+		lastSeen := entry.lastSeenUnix.Load()
+		if lastSeen != 0 && lastSeen < evictBeforeUnix {
 			delete(cp.thpCache, pid)
 			continue
 		}
-		if !entry.populated || now.Sub(entry.refreshed) >= cacheTHPCacheTTL {
+		if len(toRefresh) >= maxTHPRefreshesPerTick {
+			continue
+		}
+		thp := entry.snap.Load()
+		if thp == nil || !thp.populated || now.Sub(entry.refreshed) >= cacheTHPCacheTTL {
 			toRefresh = append(toRefresh, pid)
 		}
 	}
@@ -245,11 +344,20 @@ func (cp *CacheProfiler) RefreshTHPCache(now time.Time) {
 		pct, ok := ReadTHPPercent(cp.procRoot, pid)
 		cp.thpMu.Lock()
 		if entry, exists := cp.thpCache[pid]; exists {
-			entry.pct = pct
-			entry.ok = ok
-			entry.populated = true
 			entry.refreshed = now
-			cp.thpCache[pid] = entry
+			prev := entry.snap.Load()
+			if prev == nil || !prev.populated || prev.ok != ok || prev.pct != pct {
+				snap := &thpSnapshot{
+					pct:       pct,
+					ok:        ok,
+					populated: true,
+					gen:       cp.attrGen.Add(1),
+				}
+				if ok {
+					snap.attr = samples.AttrCacheTHPAnonHugePct.Float64(pct)
+				}
+				entry.snap.Store(snap)
+			}
 		}
 		cp.thpMu.Unlock()
 	}
@@ -467,18 +575,13 @@ func cacheSampleValue(sampleType string, meta CacheSampleMeta) int64 {
 // value-1 sample is emitted.
 func (t *Tracer) enrichCacheTrace(
 	bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata,
-) (*samples.CacheAttrMeta, []attribute.KeyValue, bool) {
+) (*samples.CacheAttrMeta, []attribute.KeyValue, uint64, bool) {
 	if !isCacheProfileType(profileType) {
-		return nil, nil, true
+		return nil, nil, 0, true
 	}
 	cp := t.cacheProfiler.Load()
 	if cp == nil {
-		return nil, nil, true
-	}
-
-	var extraRes []attribute.KeyValue
-	if cp.Active() {
-		extraRes = cp.ResourceAttrsForPID(int(bpfTrace.PID))
+		return nil, nil, 0, true
 	}
 
 	switch profileType.SampleType {
@@ -495,24 +598,32 @@ func (t *Tracer) enrichCacheTrace(
 			TID:     uint32(bpfTrace.TID),
 			Op:      op,
 		}
-		meta, ok := cp.Correlator().MatchTrace(q)
+		meta, ok := cp.Correlator().MatchOrDeferTraceLazy(q, func() any {
+			return newDeferredCacheTrace(bpfTrace, profileType)
+		})
 		if !ok {
-			deferred := newDeferredCacheTrace(bpfTrace, profileType)
-			meta, ok = cp.Correlator().MatchOrDeferTrace(q, deferred)
-			if !ok {
-				return nil, nil, false
-			}
+			return nil, nil, 0, false
+		}
+		var extraRes []attribute.KeyValue
+		var extraGen uint64
+		if cp.Active() {
+			extraRes, extraGen = cp.ResourceAttrsWithGenForPID(int(bpfTrace.PID))
 		}
 		bpfTrace.Value = cacheSampleValue(profileType.SampleType, meta)
-		return cacheSampleMetaToAttr(meta), extraRes, true
+		return cacheSampleMetaToAttr(meta), extraRes, extraGen, true
 	default:
+		var extraRes []attribute.KeyValue
+		var extraGen uint64
+		if cp.Active() {
+			extraRes, extraGen = cp.ResourceAttrsWithGenForPID(int(bpfTrace.PID))
+		}
 		bpfTrace.Value = 1
 		return &samples.CacheAttrMeta{
 			Level: CacheLevelUnknown.String(),
 			Snoop: CacheSnoopNone.String(),
 			Op:    CacheOpLoad.String(),
 			CPUID: int64(bpfTrace.CpuID),
-		}, extraRes, true
+		}, extraRes, extraGen, true
 	}
 }
 
@@ -526,13 +637,14 @@ func (t *Tracer) handleMatchedDeferredTrace(mt MatchedTrace) {
 	cacheMeta := cacheSampleMetaToAttr(mt.Meta)
 
 	var extraRes []attribute.KeyValue
+	var extraGen uint64
 	if cp := t.cacheProfiler.Load(); cp != nil && cp.Active() {
-		extraRes = cp.ResourceAttrsForPID(int(dt.pid))
+		extraRes, extraGen = cp.ResourceAttrsWithGenForPID(int(dt.pid))
 	}
 
 	if t.processManager != nil {
 		t.pmTraceMu.Lock()
-		t.processManager.HandleTraceWithCacheMeta(bpfTrace, dt.profileType, cacheMeta, extraRes)
+		t.processManager.HandleTraceWithCacheMeta(bpfTrace, dt.profileType, cacheMeta, extraRes, extraGen)
 		t.pmTraceMu.Unlock()
 		return
 	}
@@ -546,19 +658,16 @@ func (t *Tracer) handleMatchedDeferredTrace(mt MatchedTrace) {
 			AddressOrLineno: libpf.AddressOrLineno(ip),
 		})
 	}
-	var resAttrs attribute.Set
-	if len(extraRes) > 0 {
-		resAttrs = attribute.NewSet(extraRes...)
-	}
 	meta := &samples.TraceEventMeta{
-		Timestamp:     libpf.UnixTime64(times.KTime(dt.kTime).UnixNano()),
-		PID:           dt.pid,
-		TID:           dt.tid,
-		CPU:           dt.cpuID,
-		ProfileType:   dt.profileType,
-		CacheMeta:     cacheMeta,
-		Value:         val,
-		ResourceAttrs: resAttrs,
+		Timestamp:             libpf.UnixTime64(times.KTime(dt.kTime).UnixNano()),
+		PID:                   dt.pid,
+		TID:                   dt.tid,
+		CPU:                   dt.cpuID,
+		ProfileType:           dt.profileType,
+		CacheMeta:             cacheMeta,
+		Value:                 val,
+		CacheResourceAttrs:    extraRes,
+		CacheResourceAttrsGen: extraGen,
 	}
 	if err := t.traceReporter.ReportTraceEvent(trace, meta); err != nil {
 		log.Errorf("Failed to report deferred cache trace event: %v", err)
@@ -581,8 +690,9 @@ func (t *Tracer) handlePEBSFallback(fb PEBSFallback) {
 	}
 
 	var extraRes []attribute.KeyValue
+	var extraGen uint64
 	if cp := t.cacheProfiler.Load(); cp != nil {
-		extraRes = cp.ResourceAttrsForPID(int(fb.PID))
+		extraRes, extraGen = cp.ResourceAttrsWithGenForPID(int(fb.PID))
 	}
 	cacheMeta := cacheSampleMetaToAttr(fb.Meta)
 
@@ -590,7 +700,7 @@ func (t *Tracer) handlePEBSFallback(fb PEBSFallback) {
 		t.pmTraceMu.Lock()
 		t.processManager.HandleLeafIPTrace(
 			libpf.PID(fb.PID), libpf.PID(fb.TID), fb.KtimeNS, fb.Meta.CPU, fb.IP,
-			profileType, cacheMeta, val, extraRes,
+			profileType, cacheMeta, val, extraRes, extraGen,
 		)
 		t.pmTraceMu.Unlock()
 		return
@@ -605,19 +715,16 @@ func (t *Tracer) handlePEBSFallback(fb PEBSFallback) {
 			AddressOrLineno: libpf.AddressOrLineno(fb.IP),
 		})
 	}
-	var resAttrs attribute.Set
-	if len(extraRes) > 0 {
-		resAttrs = attribute.NewSet(extraRes...)
-	}
 	meta := &samples.TraceEventMeta{
-		Timestamp:     libpf.UnixTime64(times.KTime(fb.KtimeNS).UnixNano()),
-		PID:           libpf.PID(fb.PID),
-		TID:           libpf.PID(fb.TID),
-		CPU:           fb.Meta.CPU,
-		ProfileType:   profileType,
-		CacheMeta:     cacheMeta,
-		Value:         val,
-		ResourceAttrs: resAttrs,
+		Timestamp:             libpf.UnixTime64(times.KTime(fb.KtimeNS).UnixNano()),
+		PID:                   libpf.PID(fb.PID),
+		TID:                   libpf.PID(fb.TID),
+		CPU:                   fb.Meta.CPU,
+		ProfileType:           profileType,
+		CacheMeta:             cacheMeta,
+		Value:                 val,
+		CacheResourceAttrs:    extraRes,
+		CacheResourceAttrsGen: extraGen,
 	}
 	if err := t.traceReporter.ReportTraceEvent(trace, meta); err != nil {
 		log.Errorf("Failed to report PEBS fallback trace event: %v", err)
@@ -857,6 +964,7 @@ func (cp *CacheProfiler) activateState(
 	cp.state.dtlbPrecise = freqRes.dtlbPrecise
 	cp.state.cancel = cancel
 	cp.state.active = true
+	cp.publishHostSnapshotLocked()
 }
 
 func (cp *CacheProfiler) startWorkers(
@@ -1227,6 +1335,7 @@ func (cp *CacheProfiler) runTopdownLoop(ctx context.Context, leaders []*perf.Eve
 			if snap := pollTopdownLeaders(leaders, prev, hasPrev); snap.Valid {
 				cp.state.mu.Lock()
 				cp.state.topdown = snap
+				cp.publishHostSnapshotLocked()
 				cp.state.mu.Unlock()
 			}
 		}

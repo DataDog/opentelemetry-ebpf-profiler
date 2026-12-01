@@ -88,10 +88,10 @@ func (o CacheOp) String() string {
 
 // Linux UAPI perf_mem_data_src bitfield masks (include/uapi/linux/perf_event.h).
 const (
-	perfMemOpShift   = 0
-	perfMemOpMask    = 0x1f
-	perfMemOpLoad    = 0x02
-	perfMemOpStore   = 0x04
+	perfMemOpShift = 0
+	perfMemOpMask  = 0x1f
+	perfMemOpLoad  = 0x02
+	perfMemOpStore = 0x04
 
 	perfMemLvlShift   = 5
 	perfMemLvlMask    = 0x3fff
@@ -603,7 +603,7 @@ func (c *PEBSCorrelator) expirePendingTracesLocked(ring *cpuPEBSRing, nowNS uint
 
 // MatchTrace looks up the closest unmatched PEBS record matching q within 100µs.
 func (c *PEBSCorrelator) MatchTrace(q TraceMatchQuery) (CacheSampleMeta, bool) {
-	return c.MatchOrDeferTrace(q, nil)
+	return c.MatchOrDeferTraceLazy(q, nil)
 }
 
 // MatchOrDeferTrace looks up the closest unmatched PEBS record matching q within 100µs.
@@ -611,6 +611,19 @@ func (c *PEBSCorrelator) MatchTrace(q TraceMatchQuery) (CacheSampleMeta, bool) {
 // CPU's bounded pending ring so a late-arriving PEBS record can join with it without
 // emitting a duplicate or fabricated sample.
 func (c *PEBSCorrelator) MatchOrDeferTrace(q TraceMatchQuery, payload any) (CacheSampleMeta, bool) {
+	if payload == nil {
+		return c.MatchOrDeferTraceLazy(q, nil)
+	}
+	return c.MatchOrDeferTraceLazy(q, func() any { return payload })
+}
+
+// MatchOrDeferTraceLazy looks up the closest unmatched PEBS record matching q within 100µs
+// under a single lock acquisition. When no PEBS record is present yet and makePayload != nil,
+// it invokes makePayload lazily to construct the deferred payload, avoiding double lookup and
+// unnecessary allocations when a match is found.
+func (c *PEBSCorrelator) MatchOrDeferTraceLazy(
+	q TraceMatchQuery, makePayload func() any,
+) (CacheSampleMeta, bool) {
 	if int(q.CPU) >= len(c.rings) {
 		return CacheSampleMeta{}, false
 	}
@@ -626,22 +639,24 @@ func (c *PEBSCorrelator) MatchOrDeferTrace(q TraceMatchQuery, payload any) (Cach
 		return slotToMeta(slot, q.CPU), true
 	}
 
-	if payload != nil {
-		idx := ring.pendingHead & pebsRingMask
-		if ring.pending[idx].ktimeNS != 0 {
-			c.stats.UnmatchedTracesDropped.Add(1)
-		} else {
-			ring.pendingCount++
+	if makePayload != nil {
+		if payload := makePayload(); payload != nil {
+			idx := ring.pendingHead & pebsRingMask
+			if ring.pending[idx].ktimeNS != 0 {
+				c.stats.UnmatchedTracesDropped.Add(1)
+			} else {
+				ring.pendingCount++
+			}
+			ring.pending[idx] = pendingTraceSlot{
+				ktimeNS: q.KtimeNS,
+				leafIP:  q.LeafIP,
+				pid:     q.PID,
+				tid:     q.TID,
+				op:      q.Op,
+				payload: payload,
+			}
+			ring.pendingHead++
 		}
-		ring.pending[idx] = pendingTraceSlot{
-			ktimeNS: q.KtimeNS,
-			leafIP:  q.LeafIP,
-			pid:     q.PID,
-			tid:     q.TID,
-			op:      q.Op,
-			payload: payload,
-		}
-		ring.pendingHead++
 	}
 	return CacheSampleMeta{}, false
 }

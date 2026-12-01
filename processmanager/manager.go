@@ -387,19 +387,7 @@ func hashFrameCacheKey(fk frameCacheKey) uint32 {
 // trace handling to a goroutine pool, the caching strategy needs to be updated
 // accordingly.
 func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata) *libpf.Trace {
-	return pm.HandleTraceWithCacheMeta(bpfTrace, profileType, nil, nil)
-}
-
-// HandleTraceWithCacheMeta processes and reports the given eBPF trace with optional
-// correlated cache sample metadata and extra resource attributes (e.g. PMU/topdown/THP).
-func mergeResourceAttrs(base attribute.Set, extra []attribute.KeyValue) attribute.Set {
-	if len(extra) == 0 {
-		return base
-	}
-	merged := make([]attribute.KeyValue, 0, base.Len()+len(extra))
-	merged = append(merged, base.ToSlice()...)
-	merged = append(merged, extra...)
-	return attribute.NewSet(merged...)
+	return pm.HandleTraceWithCacheMeta(bpfTrace, profileType, nil, nil, 0)
 }
 
 func (pm *ProcessManager) symbolizeUserFrames(
@@ -446,30 +434,35 @@ func (pm *ProcessManager) releaseInterpreterResources(pid libpf.PID) {
 	}
 }
 
+// HandleTraceWithCacheMeta processes and reports the given eBPF trace with optional
+// correlated cache sample metadata and extra resource attributes (e.g. PMU/topdown/THP).
 func (pm *ProcessManager) HandleTraceWithCacheMeta(
 	bpfTrace *libpf.EbpfTrace,
 	profileType *samples.TypeMetadata,
 	cacheMeta *samples.CacheAttrMeta,
 	extraResourceAttrs []attribute.KeyValue,
+	extraResourceAttrsGen uint64,
 ) *libpf.Trace {
 	procMeta, resourceAttrs := pm.metaForPID(bpfTrace.PID)
 	meta := &samples.TraceEventMeta{
-		Timestamp:      libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
-		Comm:           bpfTrace.Comm,
-		PID:            bpfTrace.PID,
-		TID:            bpfTrace.TID,
-		APMServiceName: "", // filled in below
-		CPU:            bpfTrace.CpuID,
-		ExecutablePath: procMeta.Executable,
-		ContainerID:    procMeta.ContainerID,
-		ProfileType:    profileType,
-		CacheMeta:      cacheMeta,
-		Value:          bpfTrace.Value,
-		EnvVars:        procMeta.EnvVariables,
-		ResourceAttrs:  mergeResourceAttrs(resourceAttrs, extraResourceAttrs),
-		TraceID:        bpfTrace.APMTraceID,
-		SpanID:         bpfTrace.APMTransactionID,
-		ExtraMeta:      procMeta.ExtraMeta,
+		Timestamp:             libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
+		Comm:                  bpfTrace.Comm,
+		PID:                   bpfTrace.PID,
+		TID:                   bpfTrace.TID,
+		APMServiceName:        "", // filled in below
+		CPU:                   bpfTrace.CpuID,
+		ExecutablePath:        procMeta.Executable,
+		ContainerID:           procMeta.ContainerID,
+		ProfileType:           profileType,
+		CacheMeta:             cacheMeta,
+		Value:                 bpfTrace.Value,
+		EnvVars:               procMeta.EnvVariables,
+		ResourceAttrs:         resourceAttrs,
+		CacheResourceAttrs:    extraResourceAttrs,
+		CacheResourceAttrsGen: extraResourceAttrsGen,
+		TraceID:               bpfTrace.APMTraceID,
+		SpanID:                bpfTrace.APMTransactionID,
+		ExtraMeta:             procMeta.ExtraMeta,
 	}
 
 	trace := &libpf.Trace{
@@ -564,6 +557,7 @@ func (pm *ProcessManager) HandleLeafIPTrace(
 	cacheMeta *samples.CacheAttrMeta,
 	value int64,
 	extraResourceAttrs []attribute.KeyValue,
+	extraResourceAttrsGen uint64,
 ) *libpf.Trace {
 	procMeta, resourceAttrs := pm.metaForPID(pid)
 	trace := &libpf.Trace{
@@ -572,18 +566,20 @@ func (pm *ProcessManager) HandleLeafIPTrace(
 	pm.symbolizeLeafIP(pid, ip, &trace.Frames)
 
 	meta := &samples.TraceEventMeta{
-		Timestamp:      libpf.UnixTime64(times.KTime(ktimeNS).UnixNano()),
-		PID:            pid,
-		TID:            tid,
-		CPU:            cpu,
-		ExecutablePath: procMeta.Executable,
-		ContainerID:    procMeta.ContainerID,
-		ProfileType:    profileType,
-		CacheMeta:      cacheMeta,
-		Value:          value,
-		EnvVars:        procMeta.EnvVariables,
-		ResourceAttrs:  mergeResourceAttrs(resourceAttrs, extraResourceAttrs),
-		ExtraMeta:      procMeta.ExtraMeta,
+		Timestamp:             libpf.UnixTime64(times.KTime(ktimeNS).UnixNano()),
+		PID:                   pid,
+		TID:                   tid,
+		CPU:                   cpu,
+		ExecutablePath:        procMeta.Executable,
+		ContainerID:           procMeta.ContainerID,
+		ProfileType:           profileType,
+		CacheMeta:             cacheMeta,
+		Value:                 value,
+		EnvVars:               procMeta.EnvVariables,
+		ResourceAttrs:         resourceAttrs,
+		CacheResourceAttrs:    extraResourceAttrs,
+		CacheResourceAttrsGen: extraResourceAttrsGen,
+		ExtraMeta:             procMeta.ExtraMeta,
 	}
 	if err := pm.traceReporter.ReportTraceEvent(trace, meta); err != nil {
 		log.Errorf("Failed to report PEBS fallback trace event: %v", err)

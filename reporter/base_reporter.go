@@ -6,7 +6,6 @@ package reporter // import "go.opentelemetry.io/ebpf-profiler/reporter"
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -77,11 +76,25 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 	}
 
 	rtp := (*eventsTree)[key]
-	// Compared by hash to skip the map write-back when nothing changed.
-	// Merge instead of overwriting so non-cache traces for the same PID never
-	// clobber cache.* resource attributes (N-4).
-	if meta.ResourceAttrs.Equivalent() != rtp.ResourceAttrs.Equivalent() {
-		rtp.ResourceAttrs = mergeResourceAttrSets(rtp.ResourceAttrs, meta.ResourceAttrs)
+	// Fast path: skip attribute.NewSet when base ResourceAttrs are unchanged and
+	// cache.* resource attrs for this PID are already attached at the current generation.
+	baseChanged := meta.ResourceAttrs.Equivalent() != rtp.BaseResourceAttrs.Equivalent()
+	cacheChanged := len(meta.CacheResourceAttrs) > 0 && (!rtp.HasCacheResourceAttrs ||
+		(meta.CacheResourceAttrsGen > rtp.CacheResourceAttrsGen))
+	if baseChanged || cacheChanged {
+		if baseChanged {
+			rtp.BaseResourceAttrs = meta.ResourceAttrs
+		}
+		if cacheChanged {
+			rtp.CacheResourceAttrs = meta.CacheResourceAttrs
+			rtp.CacheResourceAttrsGen = meta.CacheResourceAttrsGen
+			rtp.HasCacheResourceAttrs = true
+		}
+		if rtp.HasCacheResourceAttrs {
+			rtp.ResourceAttrs = mergeResourceAttrsSlice(rtp.BaseResourceAttrs, rtp.CacheResourceAttrs)
+		} else {
+			rtp.ResourceAttrs = rtp.BaseResourceAttrs
+		}
 		(*eventsTree)[key] = rtp
 	}
 	if _, exists := rtp.Events[meta.ProfileType]; !exists {
@@ -112,21 +125,15 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 	return nil
 }
 
-func mergeResourceAttrSets(existing, incoming attribute.Set) attribute.Set {
-	if existing.Len() == 0 {
-		return incoming
+// mergeResourceAttrsSlice merges base resource attributes with cache.* resource
+// attributes into a new attribute.Set. It always copies cacheAttrs into a fresh
+// slice because attribute.NewSet sorts and deduplicates its input in place, and
+// cacheAttrs may be an immutable snapshot shared across traces and windows.
+func mergeResourceAttrsSlice(base attribute.Set, cacheAttrs []attribute.KeyValue) attribute.Set {
+	merged := make([]attribute.KeyValue, 0, base.Len()+len(cacheAttrs))
+	if base.Len() > 0 {
+		merged = append(merged, base.ToSlice()...)
 	}
-	var preservedCache []attribute.KeyValue
-	for _, kv := range existing.ToSlice() {
-		if strings.HasPrefix(string(kv.Key), "cache.") {
-			preservedCache = append(preservedCache, kv)
-		}
-	}
-	if len(preservedCache) == 0 {
-		return incoming
-	}
-	merged := make([]attribute.KeyValue, 0, len(preservedCache)+incoming.Len())
-	merged = append(merged, preservedCache...)
-	merged = append(merged, incoming.ToSlice()...)
+	merged = append(merged, cacheAttrs...)
 	return attribute.NewSet(merged...)
 }
