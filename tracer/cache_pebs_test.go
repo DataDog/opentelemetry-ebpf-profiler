@@ -174,7 +174,7 @@ func TestPEBSCorrelatorMatchExpiryAndFallback(t *testing.T) {
 
 func TestRateControllerBackoff(t *testing.T) {
 	stats := &CacheStats{}
-	rc := NewRateController(RateControllerConfig{NumCPUs: 4, InitialPeriod: 10_000, Stats: stats})
+	rc := NewRateController(RateControllerConfig{NumCPUs: 4, InitialPeriod: 10_000, MaxRatePerSec: 200, Stats: stats})
 
 	// Under 200 samples/s over 5s (500 samples = 100/s): no backoff.
 	p, backedOff := rc.Record(RateSample{CPU: 0, NowNS: 1_000_000_000, Count: 250})
@@ -196,7 +196,7 @@ func TestRateControllerBackoff(t *testing.T) {
 
 	// Repeated backoff on CPU 0 caps at 1,000,000 without affecting CPU 1.
 	now := uint64(16_000_000_000)
-	for range 10 {
+	for range 15 {
 		p, _ = rc.Record(RateSample{CPU: 0, NowNS: now, Count: 2000})
 		now += 5_000_000_000
 	}

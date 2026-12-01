@@ -26,16 +26,16 @@ import (
 const (
 	cachePEBSMmapPages     = 16
 	cachePEBSWakeupEvents  = 64
-	cacheMemLoadsPeriod    = 100_000
-	cacheMemStoresPeriod   = 200_000
-	cacheL1IFreqHz         = 25
-	cacheDTLBFreqHz        = 25
+	cacheMemLoadsPeriod    = 500_000
+	cacheMemStoresPeriod   = 5_000_000
+	cacheL1IFreqHz         = 5
+	cacheDTLBFreqHz        = 5
 	cacheMinPEBSBudgetHz   = 50
 	cacheTopdownPollPeriod = 1 * time.Second
 	cacheTHPCacheTTL       = 60 * time.Second
 	cacheTHPPollPeriod     = 1 * time.Second
 	maxTHPCacheEntries     = 4096
-	cacheExpiryTickPeriod  = 50 * time.Millisecond
+	cacheExpiryTickPeriod  = 250 * time.Millisecond
 	cacheReadErrBackoff    = 10 * time.Millisecond
 	maxConsecutiveReadErrs = 10
 	cacheMaxPEBSPrecise    = 3

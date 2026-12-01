@@ -235,7 +235,7 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 					assert.Equal(t, "DRAM", attrs["cache.level"])
 					assert.Equal(t, "HITM", attrs["cache.snoop"])
 					assert.Equal(t, "LOAD", attrs["cache.op"])
-					assert.Equal(t, "198", attrs["cache.latency_cycles"])
+					assert.Equal(t, "128", attrs["cache.latency_cycles"])
 					assert.Equal(t, wantLineHash, attrs["cache.line_hash"])
 					assert.Equal(t, "3", attrs["cache.cpu_id"])
 				} else if val == 222 {

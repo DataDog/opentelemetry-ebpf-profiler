@@ -305,7 +305,7 @@ func (st *sipState) hashTwoWords(w0, w1 uint64) uint64 {
 }
 
 const (
-	pebsRingSlots  = 256
+	pebsRingSlots  = 64
 	pebsRingMask   = pebsRingSlots - 1
 	pebsMatchWinNS = 100_000     // 100µs CLOCK_MONOTONIC correlation window (D-3)
 	pebsExpiryNS   = 500_000_000 // 500ms expiry (>2x 250ms trace poll interval, N-1)
@@ -386,11 +386,17 @@ type cpuPEBSRing struct {
 // CacheStats tracks internal cache-profiling counters for observability.
 type CacheStats struct {
 	PMIsReceived           atomic.Uint64
+	_                      [56]byte
 	CorrelatedHits         atomic.Uint64
+	_                      [56]byte
 	LeafIPFallbacks        atomic.Uint64
+	_                      [56]byte
 	UnmatchedTracesDropped atomic.Uint64
+	_                      [56]byte
 	MmapLostRecords        atomic.Uint64
+	_                      [56]byte
 	BackoffEvents          atomic.Uint64
+	_                      [56]byte
 }
 
 // PEBSCorrelator pairs PEBS perf mmap records with eBPF stack traces per CPU
@@ -724,18 +730,19 @@ func absDiffU64(a, b uint64) uint64 {
 }
 
 const (
-	defaultMaxPMIRatePerSec = 200
-	defaultRateWindowNS     = 5_000_000_000 // 5 seconds
+	defaultMaxPMIRatePerSec = 40
+	defaultRateWindowNS     = 1_000_000_000 // 1 second
 	defaultInitialPeriod    = 10_000
-	maxBackoffPeriod        = 1_000_000
+	maxBackoffPeriod        = 100_000_000
 	rateOpSlots             = 3 // indexed by CacheOpUnknown, CacheOpLoad, CacheOpStore
 )
 
 type cpuRateWindow struct {
+	mu            sync.Mutex
 	windowStartNS uint64
 	count         uint64
 	periods       [rateOpSlots]uint64
-	_             [24]byte
+	_             [80]byte // pad to 128B (2 cache lines) to prevent cross-CPU false sharing
 }
 
 // RateSample records an observed batch of PMU samples (or lost records) on a CPU.
@@ -760,9 +767,8 @@ type RateControllerConfig struct {
 // across all PEBS streams by doubling the triggering stream's sample period (up to
 // 1,000,000) whenever a CPU exceeds the threshold over a 5s window (D-4).
 type RateController struct {
-	mu             sync.Mutex
 	initialPeriods [rateOpSlots]uint64
-	maxRatePerSec  uint64
+	maxRatePerSec  atomic.Uint64
 	windowNS       uint64
 	maxPeriod      uint64
 	cpus           []cpuRateWindow
@@ -808,14 +814,15 @@ func NewRateController(cfg RateControllerConfig) *RateController {
 	for i := range cpus {
 		cpus[i].periods = initPeriods
 	}
-	return &RateController{
+	r := &RateController{
 		initialPeriods: initPeriods,
-		maxRatePerSec:  maxRate,
 		windowNS:       defaultRateWindowNS,
 		maxPeriod:      maxBackoffPeriod,
 		cpus:           cpus,
 		stats:          cfg.Stats,
 	}
+	r.maxRatePerSec.Store(maxRate)
+	return r
 }
 
 // SetMaxRatePerSec updates the combined per-CPU sample rate cap (clamped >= 1).
@@ -823,9 +830,7 @@ func (r *RateController) SetMaxRatePerSec(maxRate uint64) {
 	if maxRate < 1 {
 		maxRate = 1
 	}
-	r.mu.Lock()
-	r.maxRatePerSec = maxRate
-	r.mu.Unlock()
+	r.maxRatePerSec.Store(maxRate)
 }
 
 // CurrentPeriod returns the active sample period for CPU 0.
@@ -841,23 +846,25 @@ func (r *RateController) CurrentPeriodForCPU(cpu uint32) uint64 {
 // CurrentPeriodForOp returns the active sample period for the given CPU and CacheOp.
 func (r *RateController) CurrentPeriodForOp(cpu uint32, op CacheOp) uint64 {
 	idx := rateOpIndex(op)
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	if int(cpu) >= len(r.cpus) {
 		return r.initialPeriods[idx]
 	}
-	return r.cpus[cpu].periods[idx]
+	r.cpus[cpu].mu.Lock()
+	p := r.cpus[cpu].periods[idx]
+	r.cpus[cpu].mu.Unlock()
+	return p
 }
 
 // EffectivePeriodForOp returns the highest active sample period across all CPUs for op.
 func (r *RateController) EffectivePeriodForOp(op CacheOp) uint64 {
 	idx := rateOpIndex(op)
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	best := r.initialPeriods[idx]
 	for i := range r.cpus {
-		if r.cpus[i].periods[idx] > best {
-			best = r.cpus[i].periods[idx]
+		r.cpus[i].mu.Lock()
+		p := r.cpus[i].periods[idx]
+		r.cpus[i].mu.Unlock()
+		if p > best {
+			best = p
 		}
 	}
 	return best
@@ -872,10 +879,9 @@ func (r *RateController) CheckBackoff(sample RateSample) (uint64, bool) {
 		return 0, false
 	}
 	opIdx := rateOpIndex(sample.Op)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	win := &r.cpus[sample.CPU]
+	win.mu.Lock()
+	defer win.mu.Unlock()
 	curPeriod := win.periods[opIdx]
 	if win.windowStartNS == 0 {
 		win.windowStartNS = sample.NowNS
@@ -888,7 +894,7 @@ func (r *RateController) CheckBackoff(sample RateSample) (uint64, bool) {
 	rate := float64(win.count) / (float64(sample.NowNS-win.windowStartNS) / nsPerSecond)
 	win.windowStartNS = sample.NowNS
 	win.count = 0
-	if rate <= float64(r.maxRatePerSec) || curPeriod >= r.maxPeriod {
+	if rate <= float64(r.maxRatePerSec.Load()) || curPeriod >= r.maxPeriod {
 		return curPeriod, false
 	}
 	return min(curPeriod*2, r.maxPeriod), true
@@ -900,9 +906,10 @@ func (r *RateController) CommitPeriod(cpu uint32, op CacheOp, newPeriod uint64) 
 		return
 	}
 	opIdx := rateOpIndex(op)
-	r.mu.Lock()
-	r.cpus[cpu].periods[opIdx] = newPeriod
-	r.mu.Unlock()
+	win := &r.cpus[cpu]
+	win.mu.Lock()
+	win.periods[opIdx] = newPeriod
+	win.mu.Unlock()
 	r.stats.BackoffEvents.Add(1)
 }
 

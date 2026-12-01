@@ -6,6 +6,8 @@ package samples // import "go.opentelemetry.io/ebpf-profiler/reporter/samples"
 import (
 	"go.opentelemetry.io/otel/attribute"
 
+	"math/bits"
+
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 )
 
@@ -96,11 +98,12 @@ func (p *CacheSampleAttrProducer) CollectExtraSampleMeta(trace *libpf.Trace, met
 	if meta == nil || meta.CacheMeta == nil {
 		return innerMeta
 	}
+	cm := normalizeCacheAttrMeta(*meta.CacheMeta)
 	if innerMeta == nil {
-		return *meta.CacheMeta
+		return cm
 	}
 	return combinedSampleMeta{
-		cache: *meta.CacheMeta,
+		cache: cm,
 		inner: innerMeta,
 	}
 }
@@ -150,4 +153,16 @@ func appendCacheSampleAttrs(attrMgr *AttrTableManager, meta CacheAttrMeta, dst [
 	addStr(AttrCacheLineHash, meta.LineHash)
 	addInt(AttrCacheCPUID, meta.CPUID)
 	return dst
+}
+
+// normalizeCacheAttrMeta bounds SampleKey cardinality by log2-bucketing latency cycles
+// and keeping LineHash only for high-value contention/miss levels (HITM, L3, DRAM).
+func normalizeCacheAttrMeta(m CacheAttrMeta) CacheAttrMeta {
+	if m.LatencyCycles > 0 {
+		m.LatencyCycles = int64(1) << (bits.Len64(uint64(m.LatencyCycles)) - 1)
+	}
+	if m.Snoop != "HITM" && m.Level != "L3" && m.Level != "DRAM" {
+		m.LineHash = ""
+	}
+	return m
 }
