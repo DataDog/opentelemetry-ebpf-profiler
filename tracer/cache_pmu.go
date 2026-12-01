@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"sync"
@@ -25,18 +26,19 @@ import (
 )
 
 const (
-	// PEBS records with PERF_SAMPLE_CALLCHAIN are ~232-392 B (72 B header+fields + 20-40 frames).
-	// 8 data pages (32 KiB) hold ~80-135 records (>5x wakeup=16, preventing PERF_RECORD_LOST).
-	// Wakeup at 16 events drains within 320 ms even at cacheMinPEBSBudgetHz (50 Hz),
-	// staying under the 500 ms PEBS correlator expiry (pebsExpiryNS).
+	// Worst-case PEBS records with a 120-127 entry PERF_SAMPLE_CALLCHAIN are 1,032-1,088 B
+	// (72 B header+fields + nr*8). 16 data pages (64 KiB on 4 KiB-page hosts) hold >= 60
+	// worst-case records (>7x wakeup=8) so bursts never overflow before wakeup.
+	// Combined cache target is 19 Hz/CPU (15 Hz PEBS fixed-period budget + 2 Hz L1I + 2 Hz dTLB),
+	// drained by a single epoll goroutine with a 100 ms periodic sweep (<< 500 ms pebsExpiryNS).
 	cachePEBSMmapPages     = 16
-	cachePEBSWakeupEvents  = 1
-	cacheMemLoadsPeriod    = 500_000
-	cacheMemStoresPeriod   = 5_000_000
-	cacheL1IFreqHz         = 5
-	cacheDTLBFreqHz        = 5
-	cacheMinPEBSBudgetHz   = 50
-	cacheTopdownPollPeriod = 1 * time.Second
+	cachePEBSWakeupEvents  = 8
+	cacheMemLoadsPeriod    = 2_000_000
+	cacheMemStoresPeriod   = 20_000_000
+	cacheL1IFreqHz         = 2
+	cacheDTLBFreqHz        = 2
+	cacheMinPEBSBudgetHz   = 10
+	cacheTopdownPollPeriod = 5 * time.Second
 	cacheTHPCacheTTL       = 5 * time.Minute
 	cacheTHPPollPeriod     = 30 * time.Second
 	maxTHPCacheEntries     = 4096
@@ -482,15 +484,42 @@ func isCacheProfileType(pt *samples.TypeMetadata) bool {
 	}
 }
 
+var cacheLevelToAttrCode = [...]samples.CacheLevelCode{
+	CacheLevelUnknown: samples.CacheLevelCodeUnknown,
+	CacheLevelL1:      samples.CacheLevelCodeL1,
+	CacheLevelL2:      samples.CacheLevelCodeL2,
+	CacheLevelL3:      samples.CacheLevelCodeL3,
+	CacheLevelDRAM:    samples.CacheLevelCodeDRAM,
+}
+
+var cacheSnoopToAttrCode = [...]samples.CacheSnoopCode{
+	CacheSnoopNone: samples.CacheSnoopCodeNone,
+	CacheSnoopHit:  samples.CacheSnoopCodeHit,
+	CacheSnoopMiss: samples.CacheSnoopCodeMiss,
+	CacheSnoopHITM: samples.CacheSnoopCodeHITM,
+}
+
+var cacheOpToAttrCode = [...]samples.CacheOpCode{
+	CacheOpUnknown: samples.CacheOpCodeUnknown,
+	CacheOpLoad:    samples.CacheOpCodeLoad,
+	CacheOpStore:   samples.CacheOpCodeStore,
+}
+
 func cacheSampleMetaToAttr(meta CacheSampleMeta) *samples.CacheAttrMeta {
-	return &samples.CacheAttrMeta{
-		Level:         meta.Level.String(),
-		Snoop:         meta.Snoop.String(),
-		Op:            meta.Op.String(),
-		LineHash:      FormatLineHash(meta.LineHash),
-		LatencyCycles: int64(meta.LatencyCycles),
-		CPUID:         int64(meta.CPU),
+	lvl := samples.CacheLevelCodeUnknown
+	if int(meta.Level) < len(cacheLevelToAttrCode) {
+		lvl = cacheLevelToAttrCode[meta.Level]
 	}
+	snoop := samples.CacheSnoopCodeNone
+	if int(meta.Snoop) < len(cacheSnoopToAttrCode) {
+		snoop = cacheSnoopToAttrCode[meta.Snoop]
+	}
+	op := samples.CacheOpCodeUnknown
+	if int(meta.Op) < len(cacheOpToAttrCode) {
+		op = cacheOpToAttrCode[meta.Op]
+	}
+	cm := samples.NewCacheAttrMeta(lvl, snoop, op, meta.LatencyCycles, meta.LineHash, meta.CPU)
+	return &cm
 }
 
 func extractLeafIP(bpfTrace *libpf.EbpfTrace) uint64 {
@@ -618,12 +647,13 @@ func (t *Tracer) enrichCacheTrace(
 			extraRes, extraGen = cp.ResourceAttrsWithGenForPID(int(bpfTrace.PID))
 		}
 		bpfTrace.Value = 1
-		return &samples.CacheAttrMeta{
-			Level: CacheLevelUnknown.String(),
-			Snoop: CacheSnoopNone.String(),
-			Op:    CacheOpLoad.String(),
-			CPUID: int64(bpfTrace.CpuID),
-		}, extraRes, extraGen, true
+		cm := samples.NewCacheAttrMeta(
+			samples.CacheLevelCodeUnknown,
+			samples.CacheSnoopCodeNone,
+			samples.CacheOpCodeLoad,
+			0, 0, bpfTrace.CpuID,
+		)
+		return &cm, extraRes, extraGen, true
 	}
 }
 
@@ -856,9 +886,17 @@ func (cp *CacheProfiler) AttachWithMatch(
 	opened = append(opened, pebsRes.storeEvs...)
 	opened = append(opened, freqRes.events...)
 
+	pebsSpecs := cp.buildPEBSReaderSpecs(pebsRes.loadEvs, pebsRes.storeEvs, targetCPUs, onMatched, onFallback)
+	poller, err := newPEBSRingPoller(pebsSpecs, cachePEBSMmapPages)
+	if err != nil {
+		terminatePerfEvents(opened)
+		log.Warnf("cache profiling disabled: PEBS epoll ring setup failed: %v", err)
+		return nil
+	}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	cp.activateState(caps, evSet, pebsRes, freqRes, opened, cancel)
-	cp.startWorkers(runCtx, pebsRes.loadEvs, pebsRes.storeEvs, targetCPUs, onMatched, onFallback)
+	cp.startWorkers(runCtx, poller, targetCPUs, onFallback)
 	log.Infof("cache profiling enabled on %d CPUs (pmu=%s, max_precise=%d, pebs_budget=%d/s/core)",
 		len(targetCPUs), caps.Model, caps.MaxPrecise, pebsBudget)
 	return nil
@@ -967,17 +1005,22 @@ func (cp *CacheProfiler) activateState(
 	cp.publishHostSnapshotLocked()
 }
 
-func (cp *CacheProfiler) startWorkers(
-	ctx context.Context, loadEvs, storeEvs []*perf.Event, cpus []int,
+func (cp *CacheProfiler) buildPEBSReaderSpecs(
+	loadEvs, storeEvs []*perf.Event, cpus []int,
 	onMatched func(MatchedTrace), onFallback func(PEBSFallback),
-) {
+) []pebsReaderSpec {
+	specs := make([]pebsReaderSpec, 0, len(loadEvs)+len(storeEvs))
 	for i, ev := range loadEvs {
 		var cpuID uint32
 		if i < len(cpus) {
 			cpuID = uint32(cpus[i])
 		}
-		cp.startPEBSReader(ctx, pebsReaderSpec{
-			ev: ev, cpu: cpuID, op: CacheOpLoad, rate: cp.rate,
+		var peerEv *perf.Event
+		if i < len(storeEvs) {
+			peerEv = storeEvs[i]
+		}
+		specs = append(specs, pebsReaderSpec{
+			ev: ev, peerEv: peerEv, cpu: cpuID, op: CacheOpLoad, rate: cp.rate,
 			onMatched: onMatched, onFallback: onFallback,
 		})
 	}
@@ -986,10 +1029,27 @@ func (cp *CacheProfiler) startWorkers(
 		if i < len(cpus) {
 			cpuID = uint32(cpus[i])
 		}
-		cp.startPEBSReader(ctx, pebsReaderSpec{
-			ev: ev, cpu: cpuID, op: CacheOpStore, rate: cp.rate,
+		var peerEv *perf.Event
+		if i < len(loadEvs) {
+			peerEv = loadEvs[i]
+		}
+		specs = append(specs, pebsReaderSpec{
+			ev: ev, peerEv: peerEv, cpu: cpuID, op: CacheOpStore, rate: cp.rate,
 			onMatched: onMatched, onFallback: onFallback,
 		})
+	}
+	return specs
+}
+
+func (cp *CacheProfiler) startWorkers(
+	ctx context.Context, poller *pebsRingPoller, cpus []int, onFallback func(PEBSFallback),
+) {
+	if poller != nil {
+		cp.wg.Add(1)
+		go func() {
+			defer cp.wg.Done()
+			poller.run(ctx, cp)
+		}()
 	}
 	cp.startExpiryWorker(ctx, onFallback)
 	cp.startTHPRefresher(ctx)
@@ -1055,14 +1115,16 @@ type pmuOpenSpec struct {
 }
 
 type pebsReaderSpec struct {
-	ev           *perf.Event
-	cpu          uint32
-	op           CacheOp
-	rate         *RateController
-	onMatched    func(MatchedTrace)
-	onFallback   func(PEBSFallback)
-	readRecord   func(context.Context) (perf.Record, error)
-	updatePeriod func(uint64) error
+	ev               *perf.Event
+	peerEv           *perf.Event
+	cpu              uint32
+	op               CacheOp
+	rate             *RateController
+	onMatched        func(MatchedTrace)
+	onFallback       func(PEBSFallback)
+	readRecord       func(context.Context) (perf.Record, error)
+	updatePeriod     func(uint64) error
+	peerUpdatePeriod func(uint64) error
 }
 
 var unsupportedPMUErrs = []error{
@@ -1084,7 +1146,7 @@ func (cp *CacheProfiler) openPEBSEvent(spec pmuOpenSpec) ([]*perf.Event, int, er
 	}
 	for prec := spec.maxPrecise; prec >= cacheMinPEBSPrecise; prec-- {
 		attr := buildPEBSAttr(spec.evSpec, spec.period, prec)
-		evs, err := openPerfOnCPUs(attr, spec.cpus, uint32(spec.prog.FD()), cachePEBSMmapPages)
+		evs, err := openPerfOnCPUs(attr, spec.cpus, uint32(spec.prog.FD()))
 		if err == nil {
 			return evs, prec, nil
 		}
@@ -1132,7 +1194,7 @@ func (cp *CacheProfiler) openFreqEvent(spec pmuOpenSpec) ([]*perf.Event, int, er
 			Options: perf.Options{PreciseIP: perf.Skid(prec)},
 		}
 		attr.SetSampleFreq(spec.period)
-		evs, err := openPerfOnCPUs(attr, spec.cpus, uint32(spec.prog.FD()), 0)
+		evs, err := openPerfOnCPUs(attr, spec.cpus, uint32(spec.prog.FD()))
 		if err == nil {
 			return evs, prec, nil
 		}
@@ -1148,20 +1210,13 @@ func (cp *CacheProfiler) openFreqEvent(spec pmuOpenSpec) ([]*perf.Event, int, er
 	return nil, 0, fmt.Errorf("unable to open frequency event %s: %w", spec.evSpec.Name, lastErr)
 }
 
-func openPerfOnCPUs(attr *perf.Attr, cpus []int, progFD uint32, mmapPages int) ([]*perf.Event, error) {
+func openPerfOnCPUs(attr *perf.Attr, cpus []int, progFD uint32) ([]*perf.Event, error) {
 	evs := make([]*perf.Event, 0, len(cpus))
 	for _, cpuID := range cpus {
 		ev, err := perf.Open(attr, perf.AllThreads, cpuID, nil)
 		if err != nil {
 			terminatePerfEvents(evs)
 			return nil, err
-		}
-		if mmapPages > 0 {
-			if err := ev.MapRingNumPages(mmapPages); err != nil {
-				_ = ev.Close()
-				terminatePerfEvents(evs)
-				return nil, err
-			}
 		}
 		if err := ev.SetBPF(progFD); err != nil {
 			_ = ev.Close()
@@ -1230,48 +1285,117 @@ func shouldContinueAfterReadErr(
 	}
 }
 
+func (cp *CacheProfiler) dispatchDecodedPEBSRecord(rec decodedPEBSRecord, spec pebsReaderSpec) {
+	switch rec.recType {
+	case perfRecordTypeSample:
+		cp.handlePEBSSample(rec.sample, spec)
+	case perfRecordTypeLost:
+		cp.handlePEBSLost(rec.lost, spec)
+	case perfRecordTypeLostSamples:
+		cp.handlePEBSHardwareLost(rec.lost, spec)
+	case perfRecordTypeThrottle:
+		ts := rec.ts
+		if ts == 0 {
+			ts = monoNowNS()
+		}
+		cp.handlePEBSThrottle(ts, spec)
+	}
+}
+
 func (cp *CacheProfiler) handlePEBSRecord(rec perf.Record, spec pebsReaderSpec) {
 	switch sample := rec.(type) {
 	case *perf.SampleRecord:
-		cp.stats.PMIsReceived.Add(1)
-		cp.corr.InsertPEBSWithMatch(PEBSRecord{
+		cp.handlePEBSSample(PEBSRecord{
 			KtimeNS: sample.Time, IP: sample.IP, Addr: sample.Addr,
 			DataSrc: uint64(sample.DataSource), Weight: sample.Weight,
 			PID: sample.Pid, TID: sample.Tid, CPU: sample.CPU, Op: spec.op,
-		}, spec.onMatched, spec.onFallback)
-		cp.applyRateBackoff(RateSample{
-			CPU: sample.CPU, NowNS: sample.Time, Count: 1, Op: spec.op,
 		}, spec)
 	case *perf.LostRecord:
-		cp.stats.MmapLostRecords.Add(sample.Lost)
-		cp.applyRateBackoff(RateSample{
-			CPU: spec.cpu, NowNS: monoNowNS(), Count: sample.Lost, Op: spec.op,
-		}, spec)
+		cp.handlePEBSLost(sample.Lost, spec)
+	case *perf.LostSamplesRecord:
+		cp.handlePEBSHardwareLost(sample.Lost, spec)
+	case *perf.ThrottleRecord:
+		ts := sample.Time
+		if ts == 0 {
+			ts = monoNowNS()
+		}
+		cp.handlePEBSThrottle(ts, spec)
 	}
+}
+
+func (cp *CacheProfiler) handlePEBSSample(rec PEBSRecord, spec pebsReaderSpec) {
+	cp.stats.PMIsReceived.Add(1)
+	cp.corr.InsertPEBSWithMatch(rec, spec.onMatched, spec.onFallback)
+	cp.applyRateBackoff(RateSample{
+		CPU: rec.CPU, NowNS: rec.KtimeNS, Count: 1, Op: spec.op,
+	}, spec)
+}
+
+func (cp *CacheProfiler) handlePEBSLost(lost uint64, spec pebsReaderSpec) {
+	cp.stats.MmapLostRecords.Add(lost)
+	cp.applyRateBackoff(RateSample{
+		CPU: spec.cpu, NowNS: monoNowNS(), Count: lost, Op: spec.op,
+	}, spec)
+}
+
+func (cp *CacheProfiler) handlePEBSHardwareLost(lost uint64, spec pebsReaderSpec) {
+	cp.stats.HardwareLostSamples.Add(lost)
+	cp.applyRateBackoff(RateSample{
+		CPU: spec.cpu, NowNS: monoNowNS(), Count: lost, Op: spec.op,
+	}, spec)
+}
+
+func (cp *CacheProfiler) handlePEBSThrottle(nowNS uint64, spec pebsReaderSpec) {
+	cp.stats.ThrottleEvents.Add(1)
+	if spec.rate == nil {
+		return
+	}
+	hasPeer := spec.peerUpdatePeriod != nil || spec.peerEv != nil
+	targetOp, nextPeriod, shouldBackoff := spec.rate.CheckThrottleBackoffTarget(spec.cpu, spec.op, nowNS, hasPeer)
+	if !shouldBackoff {
+		return
+	}
+	cp.commitTargetPeriodUpdate(spec.cpu, targetOp, nextPeriod, spec, "kernel PMU throttle")
 }
 
 func (cp *CacheProfiler) applyRateBackoff(rs RateSample, spec pebsReaderSpec) {
 	if spec.rate == nil {
 		return
 	}
-	nextPeriod, shouldBackoff := spec.rate.CheckBackoff(rs)
+	hasPeer := spec.peerUpdatePeriod != nil || spec.peerEv != nil
+	targetOp, nextPeriod, shouldBackoff := spec.rate.CheckBackoffTarget(rs, hasPeer)
 	if !shouldBackoff {
 		return
 	}
-	updateFn := spec.updatePeriod
-	if updateFn == nil && spec.ev != nil {
-		updateFn = spec.ev.UpdatePeriod
+	cp.commitTargetPeriodUpdate(rs.CPU, targetOp, nextPeriod, spec, "rate budget exceeded")
+}
+
+func (cp *CacheProfiler) commitTargetPeriodUpdate(
+	cpu uint32, targetOp CacheOp, nextPeriod uint64, spec pebsReaderSpec, reason string,
+) {
+	var updateFn func(uint64) error
+	if targetOp == spec.op {
+		updateFn = spec.updatePeriod
+		if updateFn == nil && spec.ev != nil {
+			updateFn = spec.ev.UpdatePeriod
+		}
+	} else {
+		updateFn = spec.peerUpdatePeriod
+		if updateFn == nil && spec.peerEv != nil {
+			updateFn = spec.peerEv.UpdatePeriod
+		}
+		reason += " (peer stream)"
 	}
 	if updateFn != nil {
 		if err := updateFn(nextPeriod); err != nil {
-			log.Warnf("cache profiling: failed to update period on CPU %d (op=%s) to %d: %v",
-				rs.CPU, rs.Op, nextPeriod, err)
+			log.Warnf("cache profiling: failed to update period on CPU %d (op=%s) to %d (%s): %v",
+				cpu, targetOp, nextPeriod, reason, err)
 			return
 		}
 	}
-	spec.rate.CommitPeriod(rs.CPU, rs.Op, nextPeriod)
-	log.Warnf("cache profiling: CPU %d (op=%s) exceeded rate budget; backed off period to %d",
-		rs.CPU, rs.Op, nextPeriod)
+	spec.rate.CommitPeriod(cpu, targetOp, nextPeriod)
+	log.Warnf("cache profiling: CPU %d (op=%s) %s; backed off period to %d",
+		cpu, targetOp, reason, nextPeriod)
 }
 
 func monoNowNS() uint64 {
@@ -1333,13 +1457,35 @@ func (cp *CacheProfiler) runTopdownLoop(ctx context.Context, leaders []*perf.Eve
 			return
 		case <-ticker.C:
 			if snap := pollTopdownLeaders(leaders, prev, hasPrev); snap.Valid {
-				cp.state.mu.Lock()
-				cp.state.topdown = snap
-				cp.publishHostSnapshotLocked()
-				cp.state.mu.Unlock()
+				cp.updateTopdownSnapshot(snap)
 			}
 		}
 	}
+}
+
+func roundTopdownSnapshot(snap TopdownSnapshot) TopdownSnapshot {
+	snap.RetiringPct = math.Round(snap.RetiringPct*10) / 10
+	snap.BEBoundPct = math.Round(snap.BEBoundPct*10) / 10
+	snap.FEBoundPct = math.Round(snap.FEBoundPct*10) / 10
+	snap.BadSpecPct = math.Round(snap.BadSpecPct*10) / 10
+	return snap
+}
+
+// updateTopdownSnapshot rounds percentages to 1 decimal place and skips
+// bumping attrGen / republishing host snapshots when the rounded reading is unchanged.
+func (cp *CacheProfiler) updateTopdownSnapshot(snap TopdownSnapshot) bool {
+	if !snap.Valid {
+		return false
+	}
+	rounded := roundTopdownSnapshot(snap)
+	cp.state.mu.Lock()
+	defer cp.state.mu.Unlock()
+	if cp.state.topdown == rounded {
+		return false
+	}
+	cp.state.topdown = rounded
+	cp.publishHostSnapshotLocked()
+	return true
 }
 
 func pollTopdownLeaders(

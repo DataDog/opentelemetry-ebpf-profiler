@@ -45,7 +45,7 @@ func buildContract1TestProfiles(t *testing.T) pprofile.Profiles {
 
 	mk := func(meta samples.CacheAttrMeta, val int64) samples.SampleToEvents {
 		return samples.SampleToEvents{
-			samples.SampleKey{ExtraMeta: meta, TID: 101, CPU: meta.CPUID}: {
+			samples.SampleKey{ExtraMeta: meta, TID: 101, CPU: int64(meta.CPUID)}: {
 				Timestamps: []uint64{1_000_000},
 				Values:     []int64{val},
 			},
@@ -56,10 +56,10 @@ func buildContract1TestProfiles(t *testing.T) pprofile.Profiles {
 		samples.ResourceKey{PID: 42, APMServiceName: "reliability-go"}: {
 			ResourceAttrs: resAttrs,
 			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
-				loadType:  mk(samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 198, LineHash: "0123456789abcdef", CPUID: 3}, 198),
-				storeType: mk(samples.CacheAttrMeta{Level: "L3", Snoop: "NONE", Op: "STORE", LatencyCycles: 45, LineHash: "0123456789abcdef", CPUID: 7}, 1),
-				l1iType:   mk(samples.CacheAttrMeta{Level: "UNKNOWN", Snoop: "NONE", Op: "LOAD", CPUID: 2}, 1),
-				dtlbType:  mk(samples.CacheAttrMeta{Level: "UNKNOWN", Snoop: "NONE", Op: "LOAD", CPUID: 5}, 1),
+				loadType:  mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeDRAM, samples.CacheSnoopCodeHITM, samples.CacheOpCodeLoad, 198, 0x0123456789abcdef, 3), 198),
+				storeType: mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeL3, samples.CacheSnoopCodeNone, samples.CacheOpCodeStore, 45, 0x0123456789abcdef, 7), 1),
+				l1iType:   mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeUnknown, samples.CacheSnoopCodeNone, samples.CacheOpCodeLoad, 0, 0, 2), 1),
+				dtlbType:  mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeUnknown, samples.CacheSnoopCodeNone, samples.CacheOpCodeLoad, 0, 0, 5), 1),
 			},
 		},
 	}
@@ -155,7 +155,7 @@ func TestGenerateCacheProfilesDynamicPeriodAndPreciseIP(t *testing.T) {
 		samples.ResourceKey{PID: 42}: {
 			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
 				loadType: {
-					samples.SampleKey{ExtraMeta: samples.CacheAttrMeta{Level: "DRAM", Op: "LOAD", LatencyCycles: 180, CPUID: 0}, TID: 101}: {
+					samples.SampleKey{ExtraMeta: samples.NewCacheAttrMeta(samples.CacheLevelCodeDRAM, samples.CacheSnoopCodeUnset, samples.CacheOpCodeLoad, 180, 0, 0), TID: 101}: {
 						Timestamps: []uint64{1_000_000},
 						Values:     []int64{180},
 					},

@@ -539,7 +539,7 @@ func TestCacheResourceAttrsDoNotFlapOnCPUClockTrace(t *testing.T) {
 		TID:                101,
 		CPU:                0,
 		ProfileType:        loadType,
-		CacheMeta:          &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
+		CacheMeta:          testDRAMHitmMeta(180),
 		Value:              180,
 		CacheResourceAttrs: cacheRes.ToSlice(),
 	}))
@@ -616,7 +616,7 @@ func TestCacheResourceAttrsPreservedOnClearedBaseContext(t *testing.T) {
 		TID:                   101,
 		CPU:                   0,
 		ProfileType:           loadType,
-		CacheMeta:             &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
+		CacheMeta:             testDRAMHitmMeta(180),
 		Value:                 180,
 		ResourceAttrs:         attribute.NewSet(attribute.String("service.name", "old-app")),
 		CacheResourceAttrs:    cacheAttrs,
@@ -696,7 +696,7 @@ func TestCacheResourceAttrsRefreshMidWindowOnGenChange(t *testing.T) {
 		TID:                   101,
 		CPU:                   0,
 		ProfileType:           loadType,
-		CacheMeta:             &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 180, CPUID: 0},
+		CacheMeta:             testDRAMHitmMeta(180),
 		Value:                 180,
 		CacheResourceAttrs:    attrs1,
 		CacheResourceAttrsGen: gen1,
@@ -718,7 +718,7 @@ func TestCacheResourceAttrsRefreshMidWindowOnGenChange(t *testing.T) {
 		TID:                   101,
 		CPU:                   0,
 		ProfileType:           loadType,
-		CacheMeta:             &samples.CacheAttrMeta{Level: "DRAM", Snoop: "HITM", Op: "LOAD", LatencyCycles: 190, CPUID: 0},
+		CacheMeta:             testDRAMHitmMeta(190),
 		Value:                 190,
 		CacheResourceAttrs:    attrs2,
 		CacheResourceAttrsGen: gen2,
@@ -862,4 +862,16 @@ func TestResourceAttrsWithGenForPIDZeroAllocSteadyState(t *testing.T) {
 		}
 	})
 	assert.Zero(t, allocs, "steady-state ResourceAttrsWithGenForPID must perform 0 heap allocations")
+}
+
+func testDRAMHitmMeta(latency uint32) *samples.CacheAttrMeta {
+	m := samples.NewCacheAttrMeta(
+		samples.CacheLevelCodeDRAM,
+		samples.CacheSnoopCodeHITM,
+		samples.CacheOpCodeLoad,
+		latency,
+		0,
+		0,
+	)
+	return &m
 }

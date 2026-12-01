@@ -395,7 +395,13 @@ type CacheStats struct {
 	_                      [56]byte
 	MmapLostRecords        atomic.Uint64
 	_                      [56]byte
+	HardwareLostSamples    atomic.Uint64
+	_                      [56]byte
+	DecoderDiscards        atomic.Uint64
+	_                      [56]byte
 	BackoffEvents          atomic.Uint64
+	_                      [56]byte
+	ThrottleEvents         atomic.Uint64
 	_                      [56]byte
 }
 
@@ -745,7 +751,7 @@ func absDiffU64(a, b uint64) uint64 {
 }
 
 const (
-	defaultMaxPMIRatePerSec = 40
+	defaultMaxPMIRatePerSec = 19
 	defaultRateWindowNS     = 1_000_000_000 // 1 second
 	defaultInitialPeriod    = 10_000
 	maxBackoffPeriod        = 100_000_000
@@ -753,11 +759,12 @@ const (
 )
 
 type cpuRateWindow struct {
-	mu            sync.Mutex
-	windowStartNS uint64
-	count         uint64
-	periods       [rateOpSlots]uint64
-	_             [80]byte // pad to 128B (2 cache lines) to prevent cross-CPU false sharing
+	mu                    sync.Mutex
+	windowStartNS         uint64
+	count                 uint64
+	periods               [rateOpSlots]uint64
+	lastThrottleBackoffNS [rateOpSlots]uint64
+	_                     [56]byte // pad to 128B (2 cache lines) to prevent cross-CPU false sharing
 }
 
 // RateSample records an observed batch of PMU samples (or lost records) on a CPU.
@@ -778,9 +785,10 @@ type RateControllerConfig struct {
 	Stats              *CacheStats
 }
 
-// RateController enforces a combined per-CPU sample rate cap (default <= 200/s/CPU)
+// RateController enforces a combined per-CPU sample rate cap (default <= 19/s/CPU)
 // across all PEBS streams by doubling the triggering stream's sample period (up to
-// 1,000,000) whenever a CPU exceeds the threshold over a 5s window (D-4).
+// maxBackoffPeriod) whenever a CPU exceeds the threshold over a 1s window or
+// receives a kernel PERF_RECORD_THROTTLE event.
 type RateController struct {
 	initialPeriods [rateOpSlots]uint64
 	maxRatePerSec  atomic.Uint64
@@ -885,13 +893,33 @@ func (r *RateController) EffectivePeriodForOp(op CacheOp) uint64 {
 	return best
 }
 
+func otherPEBSOp(op CacheOp) (CacheOp, bool) {
+	switch op {
+	case CacheOpLoad:
+		return CacheOpStore, true
+	case CacheOpStore:
+		return CacheOpLoad, true
+	default:
+		return CacheOpUnknown, false
+	}
+}
+
 // CheckBackoff observes sample on its CPU and returns (candidatePeriod, true) if
-// the CPU's combined 5s window exceeded maxRatePerSec. It does NOT mutate the
+// the CPU's combined 1s window exceeded maxRatePerSec. It does NOT mutate the
 // stored period or increment BackoffEvents; callers must call CommitPeriod only
 // after the perf ioctl succeeds.
 func (r *RateController) CheckBackoff(sample RateSample) (uint64, bool) {
+	_, nextPeriod, ok := r.CheckBackoffTarget(sample, false)
+	return nextPeriod, ok
+}
+
+// CheckBackoffTarget observes sample on its CPU and returns (targetOp, candidatePeriod, true)
+// when the combined 1s measurement window exceeds maxRatePerSec. If the triggering stream is
+// already saturated at maxPeriod and hasPeer is true, it falls back to doubling the peer
+// PEBS stream so combined rate converges without resetting accounting silently.
+func (r *RateController) CheckBackoffTarget(sample RateSample, hasPeer bool) (CacheOp, uint64, bool) {
 	if int(sample.CPU) >= len(r.cpus) || sample.Count == 0 {
-		return 0, false
+		return sample.Op, 0, false
 	}
 	opIdx := rateOpIndex(sample.Op)
 	win := &r.cpus[sample.CPU]
@@ -903,16 +931,78 @@ func (r *RateController) CheckBackoff(sample RateSample) (uint64, bool) {
 	}
 	win.count += sample.Count
 	if sample.NowNS < win.windowStartNS || sample.NowNS-win.windowStartNS < r.windowNS {
-		return curPeriod, false
+		return sample.Op, curPeriod, false
 	}
 
 	rate := float64(win.count) / (float64(sample.NowNS-win.windowStartNS) / nsPerSecond)
 	win.windowStartNS = sample.NowNS
 	win.count = 0
-	if rate <= float64(r.maxRatePerSec.Load()) || curPeriod >= r.maxPeriod {
-		return curPeriod, false
+	if rate <= float64(r.maxRatePerSec.Load()) {
+		return sample.Op, curPeriod, false
 	}
-	return min(curPeriod*2, r.maxPeriod), true
+	if curPeriod < r.maxPeriod {
+		return sample.Op, min(curPeriod*2, r.maxPeriod), true
+	}
+	if hasPeer {
+		if peerOp, ok := otherPEBSOp(sample.Op); ok {
+			peerIdx := rateOpIndex(peerOp)
+			peerPeriod := win.periods[peerIdx]
+			if peerPeriod < r.maxPeriod {
+				return peerOp, min(peerPeriod*2, r.maxPeriod), true
+			}
+		}
+	}
+	return sample.Op, curPeriod, false
+}
+
+// CheckThrottleBackoff handles a kernel PERF_RECORD_THROTTLE event for (cpu, op)
+// by requesting an immediate period doubling, rate-limited to at most once per
+// windowNS per (cpu, op). Throttle cooldown is tracked independently and never
+// clears the combined rate-measurement window.
+func (r *RateController) CheckThrottleBackoff(cpu uint32, op CacheOp, nowNS uint64) (uint64, bool) {
+	_, nextPeriod, ok := r.CheckThrottleBackoffTarget(cpu, op, nowNS, false)
+	return nextPeriod, ok
+}
+
+// CheckThrottleBackoffTarget handles a kernel PERF_RECORD_THROTTLE event for (cpu, op),
+// falling back to the peer PEBS stream if op is already at maxPeriod and hasPeer is true.
+// Throttle cooldown does not reset the combined rate-measurement window.
+func (r *RateController) CheckThrottleBackoffTarget(
+	cpu uint32, op CacheOp, nowNS uint64, hasPeer bool,
+) (CacheOp, uint64, bool) {
+	if int(cpu) >= len(r.cpus) {
+		return op, 0, false
+	}
+	opIdx := rateOpIndex(op)
+	win := &r.cpus[cpu]
+	win.mu.Lock()
+	defer win.mu.Unlock()
+
+	targetOp := op
+	targetIdx := opIdx
+	targetPeriod := win.periods[targetIdx]
+	if targetPeriod >= r.maxPeriod {
+		if !hasPeer {
+			return targetOp, targetPeriod, false
+		}
+		peerOp, ok := otherPEBSOp(op)
+		if !ok {
+			return targetOp, targetPeriod, false
+		}
+		peerIdx := rateOpIndex(peerOp)
+		peerPeriod := win.periods[peerIdx]
+		if peerPeriod >= r.maxPeriod {
+			return peerOp, peerPeriod, false
+		}
+		targetOp = peerOp
+		targetIdx = peerIdx
+		targetPeriod = peerPeriod
+	}
+	if last := win.lastThrottleBackoffNS[targetIdx]; last != 0 && nowNS >= last && nowNS-last < r.windowNS {
+		return targetOp, targetPeriod, false
+	}
+	win.lastThrottleBackoffNS[targetIdx] = nowNS
+	return targetOp, min(targetPeriod*2, r.maxPeriod), true
 }
 
 // CommitPeriod records a successfully applied perf period update for (cpu, op).

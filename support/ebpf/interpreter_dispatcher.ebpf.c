@@ -308,9 +308,11 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
     // No Error
     break;
   case metricID_UnwindNativeErrWrongTextSection:;
-    u64 pid_tgid = (u64)trace->pid << 32 | trace->tid;
-    if (report_pid(ctx, pid_tgid, record->ratelimitAction)) {
-      increment_metric(metricID_NumUnknownPC);
+    if (!is_cache_origin(trace->origin)) {
+      u64 pid_tgid = (u64)trace->pid << 32 | trace->tid;
+      if (report_pid(ctx, pid_tgid, record->ratelimitAction)) {
+        increment_metric(metricID_NumUnknownPC);
+      }
     }
     // fallthrough
   default: increment_metric((u32)state->error_metric);
@@ -340,12 +342,9 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
   bool is_pebs_cache =
     trace->origin != 0 &&
     (trace->origin == origin_id_cache_load || trace->origin == origin_id_cache_store);
-  bool is_cache_origin =
-    is_pebs_cache ||
-    (trace->origin != 0 &&
-     (trace->origin == origin_id_cache_l1i || trace->origin == origin_id_cache_dtlb));
+  bool cache_origin = is_cache_origin(trace->origin);
 
-  if (!is_cache_origin) {
+  if (!cache_origin) {
     // Does not return once it dispatches, so anything below runs only when the
     // Go path did not fill custom labels.
     maybe_add_go_custom_labels(ctx, record);

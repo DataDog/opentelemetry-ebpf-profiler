@@ -4,9 +4,11 @@
 package samples // import "go.opentelemetry.io/ebpf-profiler/reporter/samples"
 
 import (
-	"go.opentelemetry.io/otel/attribute"
-
 	"math/bits"
+	"unsafe"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 )
@@ -32,16 +34,131 @@ const (
 	AttrCachePMUMaxPrecise   = attribute.Key("cache.pmu.max_precise")
 
 	maxCacheResourceAttrs = 7
+	maxCacheSampleAttrs   = 6
 )
 
-// CacheAttrMeta is a comparable struct carried in SampleKey.ExtraMeta for cache samples.
+// CacheLevelCode encodes Contract 1 cache.level values without heap strings.
+type CacheLevelCode uint8
+
+const (
+	CacheLevelCodeUnset CacheLevelCode = iota
+	CacheLevelCodeUnknown
+	CacheLevelCodeL1
+	CacheLevelCodeL2
+	CacheLevelCodeL3
+	CacheLevelCodeDRAM
+)
+
+var cacheLevelCodeNames = [...]string{
+	CacheLevelCodeUnset:   "",
+	CacheLevelCodeUnknown: "UNKNOWN",
+	CacheLevelCodeL1:      "L1",
+	CacheLevelCodeL2:      "L2",
+	CacheLevelCodeL3:      "L3",
+	CacheLevelCodeDRAM:    "DRAM",
+}
+
+// String returns the Contract 1 string encoding ("" when unset).
+func (c CacheLevelCode) String() string {
+	if int(c) < len(cacheLevelCodeNames) {
+		return cacheLevelCodeNames[c]
+	}
+	return ""
+}
+
+// CacheSnoopCode encodes Contract 1 cache.snoop values without heap strings.
+type CacheSnoopCode uint8
+
+const (
+	CacheSnoopCodeUnset CacheSnoopCode = iota
+	CacheSnoopCodeNone
+	CacheSnoopCodeHit
+	CacheSnoopCodeMiss
+	CacheSnoopCodeHITM
+)
+
+var cacheSnoopCodeNames = [...]string{
+	CacheSnoopCodeUnset: "",
+	CacheSnoopCodeNone:  "NONE",
+	CacheSnoopCodeHit:   "HIT",
+	CacheSnoopCodeMiss:  "MISS",
+	CacheSnoopCodeHITM:  "HITM",
+}
+
+// String returns the Contract 1 string encoding ("" when unset).
+func (c CacheSnoopCode) String() string {
+	if int(c) < len(cacheSnoopCodeNames) {
+		return cacheSnoopCodeNames[c]
+	}
+	return ""
+}
+
+// CacheOpCode encodes Contract 1 cache.op values without heap strings.
+type CacheOpCode uint8
+
+const (
+	CacheOpCodeUnset CacheOpCode = iota
+	CacheOpCodeUnknown
+	CacheOpCodeLoad
+	CacheOpCodeStore
+)
+
+var cacheOpCodeNames = [...]string{
+	CacheOpCodeUnset:   "",
+	CacheOpCodeUnknown: "UNKNOWN",
+	CacheOpCodeLoad:    "LOAD",
+	CacheOpCodeStore:   "STORE",
+}
+
+// String returns the Contract 1 string encoding ("" when unset).
+func (c CacheOpCode) String() string {
+	if int(c) < len(cacheOpCodeNames) {
+		return cacheOpCodeNames[c]
+	}
+	return ""
+}
+
+// CacheAttrMeta is a 16-byte pointer-free comparable struct carried in
+// SampleKey.ExtraMeta for cache samples (zero GC pointer scan overhead).
+// LineHash is formatted lazily as lowercase hex only on first insert into
+// the OTLP attribute table.
 type CacheAttrMeta struct {
-	Level         string
-	Snoop         string
-	Op            string
-	LineHash      string
-	LatencyCycles int64
-	CPUID         int64
+	LineHash      uint64
+	LatencyCycles uint32
+	CPUID         uint16
+	Level         CacheLevelCode
+	snoopOp       uint8 // low nibble: CacheSnoopCode, high nibble: CacheOpCode
+}
+
+// Compile-time guard: CacheAttrMeta must remain compact (16 bytes, pointer-free).
+var _ [16]byte = [unsafe.Sizeof(CacheAttrMeta{})]byte{}
+
+// NewCacheAttrMeta constructs a compact CacheAttrMeta.
+func NewCacheAttrMeta(
+	level CacheLevelCode,
+	snoop CacheSnoopCode,
+	op CacheOpCode,
+	latencyCycles uint32,
+	lineHash uint64,
+	cpuID uint32,
+) CacheAttrMeta {
+	return CacheAttrMeta{
+		LineHash:      lineHash,
+		LatencyCycles: latencyCycles,
+		CPUID:         uint16(cpuID),
+		Level:         level,
+		snoopOp:       (uint8(op) << 4) | (uint8(snoop) & 0x0f),
+	}
+}
+
+// Snoop returns the encoded snoop state.
+func (m CacheAttrMeta) Snoop() CacheSnoopCode {
+	return CacheSnoopCode(m.snoopOp & 0x0f)
+}
+
+// Op returns the encoded memory operation.
+func (m CacheAttrMeta) Op() CacheOpCode {
+	return CacheOpCode(m.snoopOp >> 4)
 }
 
 // CacheResourceInfo holds host/process cache context emitted as OTLP Resource attributes.
@@ -78,11 +195,17 @@ func CacheResourceAttrs(info CacheResourceInfo) []attribute.KeyValue {
 	return attrs
 }
 
-// CacheSampleAttrProducer implements SampleAttrProducer to attach Contract 1
-// cache attributes to OTLP samples while preserving an optional inner producer.
+// CacheSampleAttrProducer implements SampleAttrProducer and DirectSampleAttrProducer
+// to attach Contract 1 cache attributes to OTLP samples while preserving an optional
+// inner producer.
 type CacheSampleAttrProducer struct {
 	Inner SampleAttrProducer
 }
+
+var (
+	_ SampleAttrProducer       = (*CacheSampleAttrProducer)(nil)
+	_ DirectSampleAttrProducer = (*CacheSampleAttrProducer)(nil)
+)
 
 type combinedSampleMeta struct {
 	cache CacheAttrMeta
@@ -115,12 +238,12 @@ func (p *CacheSampleAttrProducer) ExtraSampleAttrs(attrMgr *AttrTableManager, ex
 	}
 	switch val := extraMeta.(type) {
 	case CacheAttrMeta:
-		return appendCacheSampleAttrs(attrMgr, val, nil)
+		return appendCacheSampleAttrs(attrMgr, val, make([]int32, 0, maxCacheSampleAttrs))
 	case *CacheAttrMeta:
 		if val == nil {
 			return nil
 		}
-		return appendCacheSampleAttrs(attrMgr, *val, nil)
+		return appendCacheSampleAttrs(attrMgr, *val, make([]int32, 0, maxCacheSampleAttrs))
 	case combinedSampleMeta:
 		var idxs []int32
 		if p.Inner != nil && val.inner != nil {
@@ -135,34 +258,76 @@ func (p *CacheSampleAttrProducer) ExtraSampleAttrs(attrMgr *AttrTableManager, ex
 	}
 }
 
-func appendCacheSampleAttrs(attrMgr *AttrTableManager, meta CacheAttrMeta, dst []int32) []int32 {
-	addStr := func(k attribute.Key, val string) {
-		if val == "" {
-			return
+// AppendExtraSampleAttrs appends Contract 1 cache sample attribute indices directly
+// into dst without allocating an intermediate []int32 slice.
+func (p *CacheSampleAttrProducer) AppendExtraSampleAttrs(
+	dst pcommon.Int32Slice, attrMgr *AttrTableManager, extraMeta any,
+) {
+	if extraMeta == nil {
+		return
+	}
+	switch val := extraMeta.(type) {
+	case CacheAttrMeta:
+		appendCacheSampleAttrsDirect(dst, attrMgr, val)
+	case *CacheAttrMeta:
+		if val != nil {
+			appendCacheSampleAttrsDirect(dst, attrMgr, *val)
 		}
-		dst = append(dst, attrMgr.appendStrIndex(k, val))
+	case combinedSampleMeta:
+		if p.Inner != nil && val.inner != nil {
+			if direct, ok := p.Inner.(DirectSampleAttrProducer); ok {
+				direct.AppendExtraSampleAttrs(dst, attrMgr, val.inner)
+			} else {
+				dst.Append(p.Inner.ExtraSampleAttrs(attrMgr, val.inner)...)
+			}
+		}
+		appendCacheSampleAttrsDirect(dst, attrMgr, val.cache)
+	default:
+		if p.Inner != nil {
+			if direct, ok := p.Inner.(DirectSampleAttrProducer); ok {
+				direct.AppendExtraSampleAttrs(dst, attrMgr, extraMeta)
+			} else {
+				dst.Append(p.Inner.ExtraSampleAttrs(attrMgr, extraMeta)...)
+			}
+		}
 	}
-	addInt := func(k attribute.Key, val int64) {
-		dst = append(dst, attrMgr.appendIntIndex(k, val))
-	}
+}
 
-	addStr(AttrCacheLevel, meta.Level)
-	addStr(AttrCacheSnoop, meta.Snoop)
-	addStr(AttrCacheOp, meta.Op)
-	addInt(AttrCacheLatencyCycles, meta.LatencyCycles)
-	addStr(AttrCacheLineHash, meta.LineHash)
-	addInt(AttrCacheCPUID, meta.CPUID)
+func appendCacheSampleAttrs(attrMgr *AttrTableManager, meta CacheAttrMeta, dst []int32) []int32 {
+	if s := meta.Level.String(); s != "" {
+		dst = append(dst, attrMgr.getOrInsertStr(AttrCacheLevel, s))
+	}
+	if s := meta.Snoop().String(); s != "" {
+		dst = append(dst, attrMgr.getOrInsertStr(AttrCacheSnoop, s))
+	}
+	if s := meta.Op().String(); s != "" {
+		dst = append(dst, attrMgr.getOrInsertStr(AttrCacheOp, s))
+	}
+	dst = append(dst, attrMgr.getOrInsertInt(AttrCacheLatencyCycles, int64(meta.LatencyCycles)))
+	if meta.LineHash != 0 {
+		dst = append(dst, attrMgr.getOrInsertHex64(AttrCacheLineHash, meta.LineHash))
+	}
+	dst = append(dst, attrMgr.getOrInsertInt(AttrCacheCPUID, int64(meta.CPUID)))
 	return dst
 }
 
+func appendCacheSampleAttrsDirect(dst pcommon.Int32Slice, attrMgr *AttrTableManager, meta CacheAttrMeta) {
+	attrMgr.AppendOptionalString(dst, AttrCacheLevel, meta.Level.String())
+	attrMgr.AppendOptionalString(dst, AttrCacheSnoop, meta.Snoop().String())
+	attrMgr.AppendOptionalString(dst, AttrCacheOp, meta.Op().String())
+	attrMgr.AppendInt(dst, AttrCacheLatencyCycles, int64(meta.LatencyCycles))
+	attrMgr.AppendOptionalHex64(dst, AttrCacheLineHash, meta.LineHash)
+	attrMgr.AppendInt(dst, AttrCacheCPUID, int64(meta.CPUID))
+}
+
 // normalizeCacheAttrMeta bounds SampleKey cardinality by log2-bucketing latency cycles
-// and keeping LineHash only for high-value contention/miss levels (HITM, L3, DRAM).
+// and retaining per-64B-line LineHash for high-value contention/miss levels (HITM, L3, DRAM).
 func normalizeCacheAttrMeta(m CacheAttrMeta) CacheAttrMeta {
 	if m.LatencyCycles > 0 {
-		m.LatencyCycles = int64(1) << (bits.Len64(uint64(m.LatencyCycles)) - 1)
+		m.LatencyCycles = uint32(1) << (bits.Len32(m.LatencyCycles) - 1)
 	}
-	if m.Snoop != "HITM" && m.Level != "L3" && m.Level != "DRAM" {
-		m.LineHash = ""
+	if m.Snoop() != CacheSnoopCodeHITM && m.Level != CacheLevelCodeL3 && m.Level != CacheLevelCodeDRAM {
+		m.LineHash = 0
 	}
 	return m
 }

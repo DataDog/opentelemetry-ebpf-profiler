@@ -261,8 +261,12 @@ func (p *Pdata) setProfile(
 			semconv.CPULogicalNumberKey, int64(sampleKey.CPU))
 
 		if p.ExtraSampleAttrProd != nil {
-			extra := p.ExtraSampleAttrProd.ExtraSampleAttrs(attrMgr, sampleKey.ExtraMeta)
-			sample.AttributeIndices().Append(extra...)
+			if direct, ok := p.ExtraSampleAttrProd.(samples.DirectSampleAttrProducer); ok {
+				direct.AppendExtraSampleAttrs(sample.AttributeIndices(), attrMgr, sampleKey.ExtraMeta)
+			} else {
+				extra := p.ExtraSampleAttrProd.ExtraSampleAttrs(attrMgr, sampleKey.ExtraMeta)
+				sample.AttributeIndices().Append(extra...)
+			}
 		}
 	} // End sample processing
 

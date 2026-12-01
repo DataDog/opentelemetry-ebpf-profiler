@@ -69,6 +69,16 @@ extern u16 origin_id_cache_store;
 extern u16 origin_id_cache_l1i;
 extern u16 origin_id_cache_dtlb;
 
+// Returns true when origin is one of the hardware cache PMU entrypoints.
+// Cache entrypoints stay passive on PID discovery and unknown-PC resync so
+// 19 Hz cpu-clock owns process synchronization (avoids short-lived PID storms).
+static EBPF_INLINE bool is_cache_origin(u16 origin)
+{
+  return origin != 0 &&
+         (origin == origin_id_cache_load || origin == origin_id_cache_store ||
+          origin == origin_id_cache_l1i || origin == origin_id_cache_dtlb);
+}
+
 // pid_ns_translation_mode is declared in native_stack_trace.ebpf.c
 extern u8 pid_ns_translation_mode;
 
@@ -1247,6 +1257,9 @@ static inline EBPF_INLINE int collect_trace(
 
   PIDPageMappingInfo *pidInfo = pid_information(pid);
   if (!pidInfo) {
+    if (is_cache_origin(origin)) {
+      return 0;
+    }
     u64 pid_tgid = (u64)pid << 32 | tid;
     if (report_pid(ctx, pid_tgid, RATELIMIT_ACTION_DEFAULT)) {
       increment_metric(metricID_NumProcNew);
