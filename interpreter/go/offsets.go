@@ -37,10 +37,11 @@ func getOffsets(vers string) support.GoRuntimeOffsets {
 		// struct so they do not move, but lr and bp are pushed down in go1.24 and
 		// earlier by the ret field, which go1.25 removed.
 		// go1.25: https://github.com/golang/go/blob/6e676ab2b809d46623acb5988248d95d1eb7939c/src/runtime/runtime2.go#L315
-		Sched_sp_off: 56,
-		Sched_pc_off: 64,
-		Sched_lr_off: 96,
-		Sched_bp_off: 104,
+		Sched_sp_off:   56,
+		Sched_pc_off:   64,
+		Sched_lr_off:   96,
+		Sched_bp_off:   104,
+		Go126_mbuckets: version.Compare(vers, "go1.27") < 0,
 	}
 
 	// Version enforcement takes place in the Loader function.

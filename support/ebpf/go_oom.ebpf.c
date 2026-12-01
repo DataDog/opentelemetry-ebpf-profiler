@@ -18,14 +18,20 @@ struct _trace_event_raw_mark_victim {
 struct loop_ctx {
   u64 gobp;
   bool complete;
+  bool go126_bucket;
 };
+
+typedef struct oom_profile_task {
+  u64 mbuckets_addr;
+  bool go126_bucket;
+} oom_profile_task;
 
 BPF_RODATA_VAR(u16, origin_id_oom, 0)
 
 struct mbuckets_data_t {
   __uint(type, BPF_MAP_TYPE_ARRAY);
   __type(key, int);
-  __type(value, struct GoBucket);
+  __type(value, struct Go126Bucket);
   __uint(max_entries, MAX_BUCKETS);
   __uint(map_flags, BPF_F_MMAPABLE);
 } mbuckets_data SEC(".maps");
@@ -33,7 +39,7 @@ struct mbuckets_data_t {
 struct profile_task_t {
   __uint(type, BPF_MAP_TYPE_HASH);
   __type(key, u32);
-  __type(value, u64);
+  __type(value, oom_profile_task);
   __uint(max_entries, 4096);
 } profile_task SEC(".maps");
 
@@ -57,7 +63,10 @@ int mark_victim_handler(u64 *ctx)
     return 0;
   }
   DEBUG_PRINT("marking victim pid=%u mbuckets=%lx", pid, go_offsets->mbuckets_addr);
-  if (bpf_map_update_elem(&profile_task, &pid, &go_offsets->mbuckets_addr, BPF_ANY)) {
+
+  oom_profile_task oomtask = {
+    .mbuckets_addr = go_offsets->mbuckets_addr, .go126_bucket = go_offsets->go126_mbuckets};
+  if (bpf_map_update_elem(&profile_task, &pid, &oomtask, BPF_ANY)) {
     DEBUG_PRINT("error updating profile_task");
     return 0;
   }
@@ -67,7 +76,7 @@ int mark_victim_handler(u64 *ctx)
 static long read_mbucket(u64 index, void *raw_ctx)
 {
   struct loop_ctx *ctx = (struct loop_ctx *)raw_ctx;
-  GoBucket *mbp        = bpf_map_lookup_elem(&mbuckets_data, &index);
+  Go126Bucket *mbp     = bpf_map_lookup_elem(&mbuckets_data, &index);
   if (!mbp) {
     return 1;
   }
@@ -98,8 +107,9 @@ static long read_mbucket(u64 index, void *raw_ctx)
       "clamped bucket %lu: nstk=%lu > MAX=%d\n", index, orig_nstk, MAX_GO_OOM_STACK_DEPTH);
   }
 
-  u64 mem_addr = gobp + sizeof(GoBucketHeader) + orig_nstk * sizeof(u64);
-  if ((err = bpf_probe_read_user(&mbp->mem, sizeof(GoMemRecord), (void *)mem_addr))) {
+  u64 mem_addr  = gobp + sizeof(GoBucketHeader) + orig_nstk * sizeof(u64);
+  u32 read_size = ctx->go126_bucket ? sizeof(Go126MemRecord) : sizeof(GoMemRecord);
+  if ((err = bpf_probe_read_user(&mbp->mem, read_size, (void *)mem_addr))) {
     DEBUG_PRINT("failed to read bucket memRecord at %lx err: %ld\n", mem_addr, err);
     return 1;
   }
@@ -129,12 +139,12 @@ int signal_deliver_handler(u64 *ctx)
   }
   DEBUG_PRINT("SIGKILL pid=%u", pid);
 
-  u64 *mbuckets_addr_ptr = bpf_map_lookup_elem(&profile_task, &pid);
-  if (!mbuckets_addr_ptr) {
-    DEBUG_PRINT("no mbuckets pointer pid=%u", pid);
+  oom_profile_task *oomtask = bpf_map_lookup_elem(&profile_task, &pid);
+  if (!oomtask) {
+    DEBUG_PRINT("no oom task pid=%u", pid);
     return 0;
   }
-  u64 mbuckets_addr = *mbuckets_addr_ptr;
+  u64 mbuckets_addr = oomtask->mbuckets_addr;
   if (!mbuckets_addr) {
     DEBUG_PRINT("invalid mbuckets pointer pid=%u", pid);
     return 0;
@@ -163,7 +173,7 @@ int signal_deliver_handler(u64 *ctx)
     return 0;
   }
 
-  struct loop_ctx lctx = {.gobp = gobp, .complete = false};
+  struct loop_ctx lctx = {.gobp = gobp, .complete = false, .go126_bucket = oomtask->go126_bucket};
   long buckets_read    = bpf_loop(MAX_BUCKETS, read_mbucket, &lctx, 0);
   if (buckets_read == -E2BIG) {
     buckets_read = MAX_BUCKETS;
@@ -174,12 +184,13 @@ int signal_deliver_handler(u64 *ctx)
   DEBUG_PRINT("read %ld buckets", buckets_read);
 
   Trace *trace = &record->trace;
-  u64 *values  = push_context_values(trace, 1);
+  u64 *values  = push_context_values(trace, 2);
   if (!values) {
     DEBUG_PRINT("error pushing context values pid=%u", pid);
     return 0;
   }
   values[0] = (u64)buckets_read;
+  values[1] = oomtask->go126_bucket ? 1 : 0;
   send_trace(ctx, trace);
   return 0;
 }

@@ -208,6 +208,8 @@ type GoRuntimeOffsets struct {
 	Sched_lr_off           uint32
 	Sched_bp_off           uint32
 	Mbuckets_addr          uint64
+	Go126_mbuckets         bool
+	Pad_cgo_0              [7]byte
 }
 type HotspotProcInfo struct {
 	Codecache_start        uint64
@@ -356,6 +358,21 @@ type GoBucket struct {
 	Stk    [128]uint64
 	Mem    GoMemRecord
 }
+type Go126MemRecordCycle struct {
+	Allocs      uint64
+	Frees       uint64
+	Alloc_bytes uint64
+	Free_bytes  uint64
+}
+type Go126MemRecord struct {
+	Active Go126MemRecordCycle
+	Future [3]Go126MemRecordCycle
+}
+type Go126Bucket struct {
+	Header GoBucketHeader
+	Stk    [128]uint64
+	Mem    Go126MemRecord
+}
 
 const (
 	Sizeof_StackDelta    = 0x4
@@ -366,8 +383,6 @@ const (
 	sizeof_PHPProcInfo           = 0x18
 	sizeof_RubyProcInfo          = 0x40
 	sizeof_ThreadContextProcInfo = 0xc
-
-	Sizeof_GoBucket = 0x470
 )
 
 const (

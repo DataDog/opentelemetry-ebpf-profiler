@@ -901,6 +901,7 @@ typedef struct GoRuntimeOffsets {
   u32 sched_lr_off;
   u32 sched_bp_off;
   u64 mbuckets_addr;
+  bool go126_mbuckets;
 } GoRuntimeOffsets;
 
 // Container for additional scratch space needed by the Go unwinder.
@@ -914,14 +915,27 @@ typedef struct GoUnwindScratchSpace {
 typedef struct GoMemRecordCycle {
   u64 allocs;
   u64 frees;
-  // TODO the size of this changes based on Go version
 } GoMemRecordCycle;
+
+// https://github.com/golang/go/blob/1fd68799c39bd4a3f7e16a1ee24fcaca3efe5357/src/runtime/mprof.go#L148
+typedef struct Go126MemRecordCycle {
+  u64 allocs;
+  u64 frees;
+  u64 alloc_bytes;
+  u64 free_bytes;
+} Go126MemRecordCycle;
 
 // https://github.com/golang/go/blob/9450dc4b5513dbdd6454bb83c902a6612dcd5733/src/runtime/mprof.go#L87
 typedef struct GoMemRecord {
   struct GoMemRecordCycle active;
   struct GoMemRecordCycle future[3];
 } GoMemRecord;
+
+// https://github.com/golang/go/blob/1fd68799c39bd4a3f7e16a1ee24fcaca3efe5357/src/runtime/mprof.go#L87
+typedef struct Go126MemRecord {
+  struct Go126MemRecordCycle active;
+  struct Go126MemRecordCycle future[3];
+} Go126MemRecord;
 
 // https://github.com/golang/go/blob/9450dc4b5513dbdd6454bb83c902a6612dcd5733/src/runtime/mprof.go#L75
 typedef struct GoBucketHeader {
@@ -935,6 +949,12 @@ typedef struct GoBucketHeader {
 
 // We must have a fixed size stack even though the real Go stack depth is variable.
 #define MAX_GO_OOM_STACK_DEPTH 128
+typedef struct Go126Bucket {
+  struct GoBucketHeader header;
+  u64 stk[MAX_GO_OOM_STACK_DEPTH];
+  struct Go126MemRecord mem;
+} Go126Bucket;
+
 typedef struct GoBucket {
   struct GoBucketHeader header;
   u64 stk[MAX_GO_OOM_STACK_DEPTH];
