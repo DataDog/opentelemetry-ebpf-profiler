@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -49,6 +48,12 @@ const (
 	cacheMaxPEBSPrecise    = 3
 	cacheL1IMaxPrecise     = 2
 	cacheMinPEBSPrecise    = 2
+
+	// Contract 1 v2 architecture-neutral OTLP sample types.
+	uarchSampleTypeLoadLatency  = "uarch_memory_load_latency"
+	uarchSampleTypeStoreSamples = "uarch_memory_store_samples"
+	uarchSampleTypeICacheMisses = "uarch_icache_misses"
+	uarchSampleTypeDTLBMisses   = "uarch_dtlb_misses"
 )
 
 type hostCacheSnapshot struct {
@@ -96,6 +101,8 @@ type cachePMUState struct {
 // CacheProfiler manages Intel Ice Lake PMU/PEBS perf events, mmap ring drainers,
 // per-CPU CLOCK_MONOTONIC correlation, and counting-mode topdown polling.
 type CacheProfiler struct {
+	backend      MicroarchBackend
+	clock        func() uint64
 	sysfsRoot    string
 	procRoot     string
 	stats        *CacheStats
@@ -118,6 +125,8 @@ func NewCacheProfiler(numCPUs int) (*CacheProfiler, error) {
 	}
 	stats := &CacheStats{}
 	cp := &CacheProfiler{
+		backend:   IntelPEBSBackend{},
+		clock:     monoNowNS,
 		sysfsRoot: "/sys",
 		procRoot:  "/proc",
 		stats:     stats,
@@ -204,15 +213,39 @@ func (cp *CacheProfiler) Topdown() TopdownSnapshot {
 	return cp.state.topdown
 }
 
+func (cp *CacheProfiler) backendName() string {
+	if cp.backend != nil {
+		return cp.backend.Name()
+	}
+	return uarchBackendIntelPEBS
+}
+
+func (cp *CacheProfiler) nowNS() uint64 {
+	if cp.clock != nil {
+		return cp.clock()
+	}
+	return monoNowNS()
+}
+
 func (cp *CacheProfiler) publishHostSnapshotLocked() *hostCacheSnapshot {
+	backendName := ""
+	if cp.state.active || cp.state.caps.Model != "" || cp.state.topdown.Valid {
+		backendName = cp.backendName()
+	}
 	info := samples.CacheResourceInfo{
-		PMUModel:    cp.state.caps.Model,
-		MaxPrecise:  int64(cp.state.caps.MaxPrecise),
-		RetiringPct: cp.state.topdown.RetiringPct,
-		BEBoundPct:  cp.state.topdown.BEBoundPct,
-		FEBoundPct:  cp.state.topdown.FEBoundPct,
-		BadSpecPct:  cp.state.topdown.BadSpecPct,
-		HasTopdown:  cp.state.topdown.Valid,
+		Backend:           backendName,
+		PMUModel:          cp.state.caps.Model,
+		TMAMaxLevel:       int64(cp.state.topdown.MaxLevel),
+		RetiringPct:       cp.state.topdown.RetiringPct,
+		FEBoundPct:        cp.state.topdown.FEBoundPct,
+		BadSpecPct:        cp.state.topdown.BadSpecPct,
+		BEBoundPct:        cp.state.topdown.BEBoundPct,
+		HasTopdown:        cp.state.topdown.Valid,
+		MemBoundPct:       cp.state.topdown.MemBoundPct,
+		CoreBoundPct:      cp.state.topdown.CoreBoundPct,
+		FetchLatencyPct:   cp.state.topdown.FetchLatencyPct,
+		FetchBandwidthPct: cp.state.topdown.FetchBandwidthPct,
+		HasTopdownL2:      cp.state.topdown.HasL2,
 	}
 	snap := &hostCacheSnapshot{
 		attrs: samples.CacheResourceAttrs(info),
@@ -356,7 +389,7 @@ func (cp *CacheProfiler) RefreshTHPCache(now time.Time) {
 					gen:       cp.attrGen.Add(1),
 				}
 				if ok {
-					snap.attr = samples.AttrCacheTHPAnonHugePct.Float64(pct)
+					snap.attr = samples.AttrMemoryTHPAnonHugePct.Float64(pct)
 				}
 				entry.snap.Store(snap)
 			}
@@ -456,18 +489,18 @@ func (t *Tracer) bindCacheOriginMetadata() {
 	if t.origins == nil {
 		return
 	}
-	t.bindOriginDynamicMeta("cache_load_latency",
+	t.bindOriginDynamicMeta(uarchSampleTypeLoadLatency,
 		t.dynamicCacheInt64(cacheMemLoadsPeriod, func(cp *CacheProfiler) int64 { return int64(cp.EffectivePeriod(CacheOpLoad)) }),
 		t.dynamicCacheInt64(cacheMaxPEBSPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedPreciseIP(CacheOpLoad)) }),
 	)
-	t.bindOriginDynamicMeta("cache_snoop_hitm",
+	t.bindOriginDynamicMeta(uarchSampleTypeStoreSamples,
 		t.dynamicCacheInt64(cacheMemStoresPeriod, func(cp *CacheProfiler) int64 { return int64(cp.EffectivePeriod(CacheOpStore)) }),
 		t.dynamicCacheInt64(cacheMaxPEBSPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedPreciseIP(CacheOpStore)) }),
 	)
-	t.bindOriginDynamicMeta("cache_l1i_misses", nil,
+	t.bindOriginDynamicMeta(uarchSampleTypeICacheMisses, nil,
 		t.dynamicCacheInt64(cacheL1IMaxPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedL1IPreciseIP()) }),
 	)
-	t.bindOriginDynamicMeta("cache_dtlb_misses", nil,
+	t.bindOriginDynamicMeta(uarchSampleTypeDTLBMisses, nil,
 		t.dynamicCacheInt64(cacheMaxPEBSPrecise, func(cp *CacheProfiler) int64 { return int64(cp.NegotiatedDTLBPreciseIP()) }),
 	)
 }
@@ -477,7 +510,8 @@ func isCacheProfileType(pt *samples.TypeMetadata) bool {
 		return false
 	}
 	switch pt.SampleType {
-	case "cache_load_latency", "cache_snoop_hitm", "cache_l1i_misses", "cache_dtlb_misses":
+	case uarchSampleTypeLoadLatency, uarchSampleTypeStoreSamples,
+		uarchSampleTypeICacheMisses, uarchSampleTypeDTLBMisses:
 		return true
 	default:
 		return false
@@ -485,18 +519,20 @@ func isCacheProfileType(pt *samples.TypeMetadata) bool {
 }
 
 var cacheLevelToAttrCode = [...]samples.CacheLevelCode{
-	CacheLevelUnknown: samples.CacheLevelCodeUnknown,
-	CacheLevelL1:      samples.CacheLevelCodeL1,
-	CacheLevelL2:      samples.CacheLevelCodeL2,
-	CacheLevelL3:      samples.CacheLevelCodeL3,
-	CacheLevelDRAM:    samples.CacheLevelCodeDRAM,
+	CacheLevelUnknown:     samples.CacheLevelCodeUnknown,
+	CacheLevelL1:          samples.CacheLevelCodeL1,
+	CacheLevelL2:          samples.CacheLevelCodeL2,
+	CacheLevelL3:          samples.CacheLevelCodeL3,
+	CacheLevelLocalDRAM:   samples.CacheLevelCodeLocalDRAM,
+	CacheLevelRemoteCache: samples.CacheLevelCodeRemoteCache,
+	CacheLevelRemoteDRAM:  samples.CacheLevelCodeRemoteDRAM,
 }
 
-var cacheSnoopToAttrCode = [...]samples.CacheSnoopCode{
-	CacheSnoopNone: samples.CacheSnoopCodeNone,
-	CacheSnoopHit:  samples.CacheSnoopCodeHit,
-	CacheSnoopMiss: samples.CacheSnoopCodeMiss,
-	CacheSnoopHITM: samples.CacheSnoopCodeHITM,
+var cacheSnoopToAttrCode = [...]samples.CacheCoherenceCode{
+	CacheSnoopNone:         samples.CacheCoherenceCodeNone,
+	CacheSnoopLocal:        samples.CacheCoherenceCodeLocal,
+	CacheSnoopPeerShared:   samples.CacheCoherenceCodePeerShared,
+	CacheSnoopPeerModified: samples.CacheCoherenceCodePeerModified,
 }
 
 var cacheOpToAttrCode = [...]samples.CacheOpCode{
@@ -510,15 +546,15 @@ func cacheSampleMetaToAttr(meta CacheSampleMeta) *samples.CacheAttrMeta {
 	if int(meta.Level) < len(cacheLevelToAttrCode) {
 		lvl = cacheLevelToAttrCode[meta.Level]
 	}
-	snoop := samples.CacheSnoopCodeNone
+	coherence := samples.CacheCoherenceCodeNone
 	if int(meta.Snoop) < len(cacheSnoopToAttrCode) {
-		snoop = cacheSnoopToAttrCode[meta.Snoop]
+		coherence = cacheSnoopToAttrCode[meta.Snoop]
 	}
 	op := samples.CacheOpCodeUnknown
 	if int(meta.Op) < len(cacheOpToAttrCode) {
 		op = cacheOpToAttrCode[meta.Op]
 	}
-	cm := samples.NewCacheAttrMeta(lvl, snoop, op, meta.LatencyCycles, meta.LineHash, meta.CPU)
+	cm := samples.NewCacheAttrMeta(lvl, coherence, op, meta.LatencyCycles, meta.LineHash, meta.CPU)
 	return &cm
 }
 
@@ -591,7 +627,7 @@ func (dt *deferredCacheTrace) toEbpfTrace(value int64) *libpf.EbpfTrace {
 }
 
 func cacheSampleValue(sampleType string, meta CacheSampleMeta) int64 {
-	if sampleType == "cache_load_latency" {
+	if sampleType == uarchSampleTypeLoadLatency {
 		return max(int64(meta.LatencyCycles), 1)
 	}
 	return 1
@@ -614,9 +650,9 @@ func (t *Tracer) enrichCacheTrace(
 	}
 
 	switch profileType.SampleType {
-	case "cache_load_latency", "cache_snoop_hitm":
+	case uarchSampleTypeLoadLatency, uarchSampleTypeStoreSamples:
 		op := CacheOpLoad
-		if profileType.SampleType == "cache_snoop_hitm" {
+		if profileType.SampleType == uarchSampleTypeStoreSamples {
 			op = CacheOpStore
 		}
 		q := TraceMatchQuery{
@@ -649,7 +685,7 @@ func (t *Tracer) enrichCacheTrace(
 		bpfTrace.Value = 1
 		cm := samples.NewCacheAttrMeta(
 			samples.CacheLevelCodeUnknown,
-			samples.CacheSnoopCodeNone,
+			samples.CacheCoherenceCodeNone,
 			samples.CacheOpCodeLoad,
 			0, 0, bpfTrace.CpuID,
 		)
@@ -708,10 +744,10 @@ func (t *Tracer) handlePEBSFallback(fb PEBSFallback) {
 	if t.origins == nil || (t.processManager == nil && t.traceReporter == nil) {
 		return
 	}
-	sampleType := "cache_load_latency"
+	sampleType := uarchSampleTypeLoadLatency
 	val := max(int64(fb.Meta.LatencyCycles), 1)
 	if fb.Meta.Op == CacheOpStore {
-		sampleType = "cache_snoop_hitm"
+		sampleType = uarchSampleTypeStoreSamples
 		val = 1
 	}
 	profileType := t.origins.lookupBySampleType(sampleType)
@@ -769,7 +805,7 @@ func registerCacheOriginIDs(coll *cebpf.CollectionSpec, origins *originRegistry)
 		{
 			varName: "origin_id_cache_load",
 			meta: &samples.TypeMetadata{
-				SampleType:   "cache_load_latency",
+				SampleType:   uarchSampleTypeLoadLatency,
 				SampleUnit:   "cycles",
 				ReportValues: true,
 				Period:       cacheMemLoadsPeriod,
@@ -780,7 +816,7 @@ func registerCacheOriginIDs(coll *cebpf.CollectionSpec, origins *originRegistry)
 		{
 			varName: "origin_id_cache_store",
 			meta: &samples.TypeMetadata{
-				SampleType:   "cache_snoop_hitm",
+				SampleType:   uarchSampleTypeStoreSamples,
 				SampleUnit:   "count",
 				ReportValues: true,
 				Period:       cacheMemStoresPeriod,
@@ -791,7 +827,7 @@ func registerCacheOriginIDs(coll *cebpf.CollectionSpec, origins *originRegistry)
 		{
 			varName: "origin_id_cache_l1i",
 			meta: &samples.TypeMetadata{
-				SampleType:   "cache_l1i_misses",
+				SampleType:   uarchSampleTypeICacheMisses,
 				SampleUnit:   "count",
 				ReportValues: true,
 				PMUEvent:     "FRONTEND_RETIRED.L1I_MISS",
@@ -801,7 +837,7 @@ func registerCacheOriginIDs(coll *cebpf.CollectionSpec, origins *originRegistry)
 		{
 			varName: "origin_id_cache_dtlb",
 			meta: &samples.TypeMetadata{
-				SampleType:   "cache_dtlb_misses",
+				SampleType:   uarchSampleTypeDTLBMisses,
 				SampleUnit:   "count",
 				ReportValues: true,
 				PMUEvent:     "MEM_INST_RETIRED.STLB_MISS_LOADS",
@@ -870,7 +906,7 @@ func (cp *CacheProfiler) AttachWithMatch(
 		return nil
 	}
 
-	evSet := ResolveIceLakeEvents(cp.sysfsRoot)
+	evSet := cp.backend.ResolveEvents(cp.sysfsRoot)
 	pebsRes, err := cp.attachPEBSEvents(caps, evSet, ebpfProgs, targetCPUs)
 	if err != nil {
 		log.Warnf("cache profiling disabled: PEBS open failed: %v", err)
@@ -886,7 +922,14 @@ func (cp *CacheProfiler) AttachWithMatch(
 	opened = append(opened, pebsRes.storeEvs...)
 	opened = append(opened, freqRes.events...)
 
-	pebsSpecs := cp.buildPEBSReaderSpecs(pebsRes.loadEvs, pebsRes.storeEvs, targetCPUs, onMatched, onFallback)
+	// Decouple reporting callbacks (which contend on pmTraceMu) from the epoll ring
+	// poller and expiry worker via a bounded handoff queue so reporting stalls never
+	// block mmap ring draining or correlation.
+	dispatcher := newPEBSReportDispatcher(defaultPEBSReportQueueCap, onMatched, onFallback, cp.stats)
+	pebsSpecs := cp.buildPEBSReaderSpecs(
+		pebsRes.loadEvs, pebsRes.storeEvs, targetCPUs,
+		dispatcher.enqueueMatched, dispatcher.enqueueFallback,
+	)
 	poller, err := newPEBSRingPoller(pebsSpecs, cachePEBSMmapPages)
 	if err != nil {
 		terminatePerfEvents(opened)
@@ -896,18 +939,21 @@ func (cp *CacheProfiler) AttachWithMatch(
 
 	runCtx, cancel := context.WithCancel(ctx)
 	cp.activateState(caps, evSet, pebsRes, freqRes, opened, cancel)
-	cp.startWorkers(runCtx, poller, targetCPUs, onFallback)
-	log.Infof("cache profiling enabled on %d CPUs (pmu=%s, max_precise=%d, pebs_budget=%d/s/core)",
-		len(targetCPUs), caps.Model, caps.MaxPrecise, pebsBudget)
+	cp.startWorkers(runCtx, poller, dispatcher, targetCPUs)
+	log.Infof("cache profiling enabled on %d CPUs (backend=%s, pmu=%s, max_precise=%d, tma_l2=%v, pebs_budget=%d/s/core)",
+		len(targetCPUs), cp.backendName(), caps.Model, caps.MaxPrecise, evSet.HasTopdownL2, pebsBudget)
 	return nil
 }
 
 func (cp *CacheProfiler) probeHostPMU() (PMUCaps, bool) {
-	if runtime.GOARCH != "amd64" {
-		log.Warnf("cache profiling disabled: unsupported architecture %s (requires amd64)", runtime.GOARCH)
+	if cp.backend == nil {
+		cp.backend = IntelPEBSBackend{}
+	}
+	if !cp.backend.Supported() {
+		log.Warnf("cache profiling disabled: backend %s unsupported on this host", cp.backend.Name())
 		return PMUCaps{}, false
 	}
-	caps, err := ReadPMUCaps(cp.sysfsRoot)
+	caps, err := cp.backend.ProbeCaps(cp.sysfsRoot)
 	if err != nil || caps.Model == "" || caps.MaxPrecise < cacheMinPEBSPrecise {
 		log.Warnf("cache profiling disabled: unsupported host PMU (caps=%+v, err=%v)", caps, err)
 		return PMUCaps{}, false
@@ -1042,8 +1088,17 @@ func (cp *CacheProfiler) buildPEBSReaderSpecs(
 }
 
 func (cp *CacheProfiler) startWorkers(
-	ctx context.Context, poller *pebsRingPoller, cpus []int, onFallback func(PEBSFallback),
+	ctx context.Context, poller *pebsRingPoller, dispatcher *pebsReportDispatcher, cpus []int,
 ) {
+	var onFallback func(PEBSFallback)
+	if dispatcher != nil {
+		onFallback = dispatcher.enqueueFallback
+		cp.wg.Add(1)
+		go func() {
+			defer cp.wg.Done()
+			dispatcher.run(ctx)
+		}()
+	}
 	if poller != nil {
 		cp.wg.Add(1)
 		go func() {
@@ -1294,11 +1349,9 @@ func (cp *CacheProfiler) dispatchDecodedPEBSRecord(rec decodedPEBSRecord, spec p
 	case perfRecordTypeLostSamples:
 		cp.handlePEBSHardwareLost(rec.lost, spec)
 	case perfRecordTypeThrottle:
-		ts := rec.ts
-		if ts == 0 {
-			ts = monoNowNS()
-		}
-		cp.handlePEBSThrottle(ts, spec)
+		// Use consistent monotonic accounting time rather than per-ring event time
+		// so out-of-order ring records cannot rewind throttle cooldowns.
+		cp.handlePEBSThrottle(cp.nowNS(), spec)
 	}
 }
 
@@ -1315,33 +1368,31 @@ func (cp *CacheProfiler) handlePEBSRecord(rec perf.Record, spec pebsReaderSpec) 
 	case *perf.LostSamplesRecord:
 		cp.handlePEBSHardwareLost(sample.Lost, spec)
 	case *perf.ThrottleRecord:
-		ts := sample.Time
-		if ts == 0 {
-			ts = monoNowNS()
-		}
-		cp.handlePEBSThrottle(ts, spec)
+		cp.handlePEBSThrottle(cp.nowNS(), spec)
 	}
 }
 
 func (cp *CacheProfiler) handlePEBSSample(rec PEBSRecord, spec pebsReaderSpec) {
 	cp.stats.PMIsReceived.Add(1)
 	cp.corr.InsertPEBSWithMatch(rec, spec.onMatched, spec.onFallback)
+	// Use consistent monotonic accounting time for shared rate/throttle windows
+	// while retaining rec.KtimeNS strictly for PEBS-to-eBPF trace correlation.
 	cp.applyRateBackoff(RateSample{
-		CPU: rec.CPU, NowNS: rec.KtimeNS, Count: 1, Op: spec.op,
+		CPU: rec.CPU, NowNS: cp.nowNS(), Count: 1, Op: spec.op,
 	}, spec)
 }
 
 func (cp *CacheProfiler) handlePEBSLost(lost uint64, spec pebsReaderSpec) {
 	cp.stats.MmapLostRecords.Add(lost)
 	cp.applyRateBackoff(RateSample{
-		CPU: spec.cpu, NowNS: monoNowNS(), Count: lost, Op: spec.op,
+		CPU: spec.cpu, NowNS: cp.nowNS(), Count: lost, Op: spec.op,
 	}, spec)
 }
 
 func (cp *CacheProfiler) handlePEBSHardwareLost(lost uint64, spec pebsReaderSpec) {
 	cp.stats.HardwareLostSamples.Add(lost)
 	cp.applyRateBackoff(RateSample{
-		CPU: spec.cpu, NowNS: monoNowNS(), Count: lost, Op: spec.op,
+		CPU: spec.cpu, NowNS: cp.nowNS(), Count: lost, Op: spec.op,
 	}, spec)
 }
 
@@ -1406,50 +1457,72 @@ func monoNowNS() uint64 {
 	return uint64(ts.Nano())
 }
 
+type topdownLeader struct {
+	ev    *perf.Event
+	hasL2 bool
+}
+
 func (cp *CacheProfiler) startTopdownPoller(ctx context.Context, cpus []int) {
-	leaders := make([]*perf.Event, 0, len(cpus))
+	leaders := make([]topdownLeader, 0, len(cpus))
+	rawEvents := make([]*perf.Event, 0, len(cpus))
 	for _, cpuID := range cpus {
-		leader, err := cp.openTopdownGroup(cpuID)
+		leader, hasL2, err := cp.openTopdownGroup(cpuID)
 		if err != nil {
 			log.Debugf("cache profiling: topdown counting group unavailable on CPU %d: %v", cpuID, err)
 			continue
 		}
-		leaders = append(leaders, leader)
+		leaders = append(leaders, topdownLeader{ev: leader, hasL2: hasL2})
+		rawEvents = append(rawEvents, leader)
 	}
 	if len(leaders) == 0 {
 		log.Warnf("cache profiling: topdown counting group unavailable on all %d CPUs", len(cpus))
 		return
 	}
 	cp.state.mu.Lock()
-	cp.state.topdownGroup = append(cp.state.topdownGroup, leaders...)
+	cp.state.topdownGroup = append(cp.state.topdownGroup, rawEvents...)
 	cp.state.mu.Unlock()
 
 	cp.wg.Add(1)
 	go cp.runTopdownLoop(ctx, leaders)
 }
 
-func (cp *CacheProfiler) openTopdownGroup(cpuID int) (*perf.Event, error) {
-	group := &perf.Group{
-		CountFormat: perf.CountFormat{Enabled: true, Running: true, ID: true},
-	}
-	for _, ev := range []RawPMUEvent{
+func (cp *CacheProfiler) openTopdownGroup(cpuID int) (*perf.Event, bool, error) {
+	l1Events := []RawPMUEvent{
 		cp.state.events.TopdownSlots,
 		cp.state.events.TopdownRetiring,
 		cp.state.events.TopdownBEBound,
 		cp.state.events.TopdownFEBound,
 		cp.state.events.TopdownBadSpec,
-	} {
+	}
+	if cp.state.events.HasTopdownL2 {
+		l2Events := append(slices.Clone(l1Events),
+			cp.state.events.TopdownMemBound,
+			cp.state.events.TopdownFetchLat,
+		)
+		if leader, err := openRawPerfGroup(cpuID, l2Events); err == nil {
+			return leader, true, nil
+		}
+	}
+	leader, err := openRawPerfGroup(cpuID, l1Events)
+	return leader, false, err
+}
+
+func openRawPerfGroup(cpuID int, events []RawPMUEvent) (*perf.Event, error) {
+	group := &perf.Group{
+		CountFormat: perf.CountFormat{Enabled: true, Running: true, ID: true},
+	}
+	for _, ev := range events {
 		group.Add(rawPMUConfigurator{config: ev.Config})
 	}
 	return group.Open(perf.AllThreads, cpuID)
 }
 
-func (cp *CacheProfiler) runTopdownLoop(ctx context.Context, leaders []*perf.Event) {
+func (cp *CacheProfiler) runTopdownLoop(ctx context.Context, leaders []topdownLeader) {
 	defer cp.wg.Done()
 	ticker := time.NewTicker(cacheTopdownPollPeriod)
 	defer ticker.Stop()
 
-	prev := make([][topdownCounterCount]uint64, len(leaders))
+	prev := make([][topdownL2CounterCount]uint64, len(leaders))
 	hasPrev := make([]bool, len(leaders))
 	for {
 		select {
@@ -1463,11 +1536,21 @@ func (cp *CacheProfiler) runTopdownLoop(ctx context.Context, leaders []*perf.Eve
 	}
 }
 
+func round1(v float64) float64 {
+	return math.Round(v*10) / 10
+}
+
 func roundTopdownSnapshot(snap TopdownSnapshot) TopdownSnapshot {
-	snap.RetiringPct = math.Round(snap.RetiringPct*10) / 10
-	snap.BEBoundPct = math.Round(snap.BEBoundPct*10) / 10
-	snap.FEBoundPct = math.Round(snap.FEBoundPct*10) / 10
-	snap.BadSpecPct = math.Round(snap.BadSpecPct*10) / 10
+	snap.RetiringPct = round1(snap.RetiringPct)
+	snap.BEBoundPct = round1(snap.BEBoundPct)
+	snap.FEBoundPct = round1(snap.FEBoundPct)
+	snap.BadSpecPct = round1(snap.BadSpecPct)
+	if snap.HasL2 {
+		snap.MemBoundPct = round1(snap.MemBoundPct)
+		snap.CoreBoundPct = round1(max(0.0, snap.BEBoundPct-snap.MemBoundPct))
+		snap.FetchLatencyPct = round1(snap.FetchLatencyPct)
+		snap.FetchBandwidthPct = round1(max(0.0, snap.FEBoundPct-snap.FetchLatencyPct))
+	}
 	return snap
 }
 
@@ -1489,18 +1572,26 @@ func (cp *CacheProfiler) updateTopdownSnapshot(snap TopdownSnapshot) bool {
 }
 
 func pollTopdownLeaders(
-	leaders []*perf.Event,
-	prev [][topdownCounterCount]uint64,
+	leaders []topdownLeader,
+	prev [][topdownL2CounterCount]uint64,
 	hasPrev []bool,
 ) TopdownSnapshot {
-	var totalDeltas [topdownCounterCount]uint64
+	var totalDeltas [topdownL2CounterCount]uint64
+	allL2 := len(leaders) > 0
 	for i, leader := range leaders {
-		curr, ok := readTopdownCounters(leader)
+		if !leader.hasL2 {
+			allL2 = false
+		}
+		count := topdownCounterCount
+		if leader.hasL2 {
+			count = topdownL2CounterCount
+		}
+		curr, ok := readTopdownCounters(leader.ev, count)
 		if !ok {
 			continue
 		}
 		if hasPrev[i] && curr[topdownIdxSlots] > prev[i][topdownIdxSlots] {
-			for k := range topdownCounterCount {
+			for k := range count {
 				if curr[k] >= prev[i][k] {
 					totalDeltas[k] += curr[k] - prev[i][k]
 				}
@@ -1509,17 +1600,17 @@ func pollTopdownLeaders(
 		prev[i] = curr
 		hasPrev[i] = true
 	}
-	var zero [topdownCounterCount]uint64
-	return ComputeTopdownDeltas(zero, totalDeltas)
+	var zero [topdownL2CounterCount]uint64
+	return ComputeTopdownDeltasL2(zero, totalDeltas, allL2)
 }
 
-func readTopdownCounters(leader *perf.Event) ([topdownCounterCount]uint64, bool) {
-	var out [topdownCounterCount]uint64
+func readTopdownCounters(leader *perf.Event, count int) ([topdownL2CounterCount]uint64, bool) {
+	var out [topdownL2CounterCount]uint64
 	gc, err := leader.ReadGroupCount()
-	if err != nil || len(gc.Values) < topdownCounterCount {
+	if err != nil || len(gc.Values) < count {
 		return out, false
 	}
-	for i := range topdownCounterCount {
+	for i := range count {
 		out[i] = gc.Values[i].Value
 	}
 	return out, true

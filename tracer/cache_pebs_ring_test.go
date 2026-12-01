@@ -6,6 +6,7 @@ package tracer
 import (
 	"context"
 	"encoding/binary"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
+
+	"go.opentelemetry.io/ebpf-profiler/libpf"
 )
 
 func encodeTestPEBSSample(
@@ -229,6 +232,8 @@ func TestRateControllerThrottleBackoffRateLimitedAnd19HzBudget(t *testing.T) {
 
 	cp, err := NewCacheProfiler(4)
 	require.NoError(t, err)
+	var clockNS uint64
+	cp.clock = func() uint64 { return clockNS }
 
 	var updates []uint64
 	spec := pebsReaderSpec{
@@ -242,20 +247,23 @@ func TestRateControllerThrottleBackoffRateLimitedAnd19HzBudget(t *testing.T) {
 	}
 
 	// First throttle at t=1.0s triggers immediate doubling (2M -> 4M).
-	cp.handlePEBSRecord(&perf.ThrottleRecord{Time: 1_000_000_000}, spec)
+	clockNS = 1_000_000_000
+	cp.handlePEBSRecord(&perf.ThrottleRecord{Time: clockNS}, spec)
 	require.Equal(t, []uint64{4_000_000}, updates)
 	assert.Equal(t, uint64(4_000_000), cp.rate.CurrentPeriodForOp(2, CacheOpLoad))
 	assert.Equal(t, uint64(1), cp.stats.ThrottleEvents.Load())
 	assert.Equal(t, uint64(1), cp.stats.BackoffEvents.Load())
 
 	// Second throttle 200ms later (within 1s windowNS) must be counted but rate-limited (no double-backoff).
-	cp.handlePEBSRecord(&perf.ThrottleRecord{Time: 1_200_000_000}, spec)
+	clockNS = 1_200_000_000
+	cp.handlePEBSRecord(&perf.ThrottleRecord{Time: clockNS}, spec)
 	assert.Equal(t, []uint64{4_000_000}, updates)
 	assert.Equal(t, uint64(2), cp.stats.ThrottleEvents.Load())
 	assert.Equal(t, uint64(1), cp.stats.BackoffEvents.Load())
 
 	// Third throttle >= 1s later triggers next doubling (4M -> 8M).
-	cp.handlePEBSRecord(&perf.ThrottleRecord{Time: 2_100_000_000}, spec)
+	clockNS = 2_100_000_000
+	cp.handlePEBSRecord(&perf.ThrottleRecord{Time: clockNS}, spec)
 	require.Equal(t, []uint64{4_000_000, 8_000_000}, updates)
 	assert.Equal(t, uint64(8_000_000), cp.rate.CurrentPeriodForOp(2, CacheOpLoad))
 	assert.Equal(t, uint64(3), cp.stats.ThrottleEvents.Load())
@@ -560,4 +568,234 @@ func TestPEBSHardwareLostSamplesAndDecoderDiscardsSeparated(t *testing.T) {
 	cp.handlePEBSRecord(&perf.LostSamplesRecord{Lost: 4}, ring.spec)
 	assert.Equal(t, uint64(3), cp.stats.MmapLostRecords.Load())
 	assert.Equal(t, uint64(15), cp.stats.HardwareLostSamples.Load())
+}
+
+
+func TestPEBSRingPollerBlockedCallbackDoesNotStallOtherRingAndExposesOverflow(t *testing.T) {
+	cp, err := NewCacheProfiler(2)
+	require.NoError(t, err)
+
+	const ringSize = 4096
+	const queueCap = 4
+
+	var metas [2]unix.PerfEventMmapPage
+	datas := [2][]byte{make([]byte, ringSize), make([]byte, ringSize)}
+
+	ring0CallbackEntered := make(chan struct{}, 1)
+	releaseRing0Callback := make(chan struct{})
+	var deliveredRing0 atomic.Int64
+	var deliveredRing1 atomic.Int64
+
+	disp := newPEBSReportDispatcher(
+		queueCap,
+		func(mt MatchedTrace) {
+			if mt.Meta.CPU == 0 {
+				select {
+				case ring0CallbackEntered <- struct{}{}:
+				default:
+				}
+				<-releaseRing0Callback
+				deliveredRing0.Add(1)
+				return
+			}
+			deliveredRing1.Add(1)
+		},
+		nil,
+		cp.stats,
+	)
+
+	epollFD, err := unix.EpollCreate1(unix.EPOLL_CLOEXEC)
+	require.NoError(t, err)
+	wakeupFD, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
+	require.NoError(t, err)
+	require.NoError(t, unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, wakeupFD, &unix.EpollEvent{
+		Events: unix.EPOLLIN,
+		Fd:     pebsWakeupSentinelFD,
+	}))
+
+	poller := &pebsRingPoller{
+		epollFD:        epollFD,
+		epollTimeoutMS: 10,
+		wakeupFD:       wakeupFD,
+		rings: []pebsMmapRing{
+			{
+				fd:   -1,
+				meta: &metas[0],
+				data: datas[0],
+				mask: ringSize - 1,
+				spec: pebsReaderSpec{cpu: 0, op: CacheOpLoad, rate: cp.rate, onMatched: disp.enqueueMatched},
+			},
+			{
+				fd:   -1,
+				meta: &metas[1],
+				data: datas[1],
+				mask: ringSize - 1,
+				spec: pebsReaderSpec{cpu: 1, op: CacheOpLoad, rate: cp.rate, onMatched: disp.enqueueMatched},
+			},
+		},
+		scratch: make([]byte, pebsDefaultScratchSize),
+		batch:   make([]decodedPEBSRecord, 0, pebsDefaultBatchCap),
+	}
+
+	loadRaw := uint64((perfMemOpLoad << perfMemOpShift) | (perfMemLvlLocRAM << perfMemLvlShift) | (perfMemSnoopHITM << perfMemSnoopShift))
+
+	// Register a deferred trace for Ring 0 (CPU 0) and enqueue its PEBS sample so the
+	// dispatcher enters onMatched and blocks (simulating pmTraceMu contention).
+	_, matched := cp.corr.MatchOrDeferTrace(TraceMatchQuery{
+		CPU: 0, KtimeNS: 1_000_000_000, PID: 42, TID: 101, Op: CacheOpLoad,
+	}, deferredCacheTrace{pid: 42, tid: 101})
+	require.False(t, matched)
+	writeToSyntheticRing(&metas[0], datas[0],
+		encodeTestPEBSSample(0x401000, 42, 101, 1_000_000_000, 0x7fff00001000, 0, []uint64{0x1}, 190, loadRaw))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		disp.run(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		poller.run(ctx, cp)
+	}()
+
+	select {
+	case <-ring0CallbackEntered:
+	case <-time.After(1 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for Ring 0 callback to block")
+	}
+
+	// WHILE Ring 0's reporting callback is STILL blocked:
+	// 1. Arrive a brand-new sample on Ring 1 (CPU 1) and verify poller drains it
+	//    (advancing Data_tail) and correlates it without stalling.
+	_, matched = cp.corr.MatchOrDeferTrace(TraceMatchQuery{
+		CPU: 1, KtimeNS: 1_000_010_000, PID: 42, TID: 202, Op: CacheOpLoad,
+	}, deferredCacheTrace{pid: 42, tid: 202})
+	require.False(t, matched)
+	writeToSyntheticRing(&metas[1], datas[1],
+		encodeTestPEBSSample(0x402000, 42, 202, 1_000_010_000, 0x7fff00002000, 1, []uint64{0x2}, 210, loadRaw))
+
+	require.Eventually(t, func() bool {
+		return atomic.LoadUint64(&metas[1].Data_tail) == atomic.LoadUint64(&metas[1].Data_head) &&
+			cp.stats.CorrelatedHits.Load() >= 2
+	}, 1*time.Second, 5*time.Millisecond, "Ring 1 must drain and correlate while Ring 0 callback is blocked")
+	assert.Zero(t, deliveredRing0.Load(), "Ring 0 callback must still be blocked")
+
+	// 2. Burst more records than queueCap onto Ring 1 while Ring 0 remains blocked:
+	//    Ring 1 must still drain cleanly and overflow must be counted in ReportQueueOverflows.
+	const overflowBurst = 12
+	for i := range overflowBurst {
+		ts := uint64(1_000_020_000 + i*10_000)
+		_, m := cp.corr.MatchOrDeferTrace(TraceMatchQuery{
+			CPU: 1, KtimeNS: ts, PID: 42, TID: uint32(300 + i), Op: CacheOpLoad,
+		}, deferredCacheTrace{pid: 42, tid: libpf.PID(300 + i)})
+		require.False(t, m)
+		writeToSyntheticRing(&metas[1], datas[1],
+			encodeTestPEBSSample(0x403000, 42, uint32(300+i), ts, 0x7fff00003000, 1, []uint64{0x3}, 180, loadRaw))
+	}
+
+	require.Eventually(t, func() bool {
+		return atomic.LoadUint64(&metas[1].Data_tail) == atomic.LoadUint64(&metas[1].Data_head) &&
+			cp.stats.ReportQueueOverflows.Load() > 0
+	}, 1*time.Second, 5*time.Millisecond, "bounded handoff must drop overflow without stalling Ring 1")
+
+	overflows := cp.stats.ReportQueueOverflows.Load()
+	assert.GreaterOrEqual(t, overflows, uint64(overflowBurst+1-queueCap))
+
+	// 3. Unblock Ring 0 callback and confirm buffered Ring 1 items deliver cleanly.
+	close(releaseRing0Callback)
+	require.Eventually(t, func() bool {
+		return deliveredRing0.Load() == 1 && deliveredRing1.Load() == int64(queueCap)
+	}, 1*time.Second, 5*time.Millisecond)
+
+	cancel()
+	wg.Wait()
+}
+
+func TestPEBSRingOutOfOrderTimestampsMonotonicRateAndThrottle(t *testing.T) {
+	// Part A: Direct RateController out-of-order throttle guard (nowNS < last must never
+	// bypass cooldown or rewind lastThrottleBackoffNS).
+	rc := NewRateController(RateControllerConfig{
+		NumCPUs:            2,
+		InitialLoadPeriod:  maxBackoffPeriod,
+		InitialStorePeriod: 20_000_000,
+		MaxRatePerSec:      15,
+	})
+	targetOp, nextP, ok := rc.CheckThrottleBackoffTarget(0, CacheOpLoad, 2_000_000_000, true)
+	require.True(t, ok)
+	assert.Equal(t, CacheOpStore, targetOp)
+	assert.Equal(t, uint64(40_000_000), nextP)
+	rc.CommitPeriod(0, targetOp, nextP)
+
+	// Older store throttle (1.9s < 2.0s) must NOT bypass cooldown or rewind timestamp.
+	_, _, ok = rc.CheckThrottleBackoffTarget(0, CacheOpStore, 1_900_000_000, true)
+	assert.False(t, ok, "older throttle timestamp must not bypass peer cooldown")
+
+	// Throttle at 2.5s (0.5s after 2.0s; would look >=1s after 1.9s if rewound) must STILL be blocked.
+	_, _, ok = rc.CheckThrottleBackoffTarget(0, CacheOpStore, 2_500_000_000, true)
+	assert.False(t, ok, "stored throttle timestamp must not have been rewound to 1.9s")
+
+	// Throttle at 3.0s (1.0s after 2.0s) is now allowed.
+	targetOp, nextP, ok = rc.CheckThrottleBackoffTarget(0, CacheOpStore, 3_000_000_000, true)
+	require.True(t, ok)
+	assert.Equal(t, CacheOpStore, targetOp)
+	assert.Equal(t, uint64(80_000_000), nextP)
+
+	// Part B: Two-ring delivery (Ring 0 = saturated load, Ring 1 = store on same CPU 0)
+	// with out-of-order event timestamps (load at 2.0s before store at 1.9s).
+	cp, err := NewCacheProfiler(2)
+	require.NoError(t, err)
+	var monoTick atomic.Uint64
+	monoTick.Store(10_000_000_000)
+	cp.clock = func() uint64 { return monoTick.Add(1_000) } // monotonically advancing accounting clock
+
+	// Saturate load stream on CPU 0.
+	cp.rate.CommitPeriod(0, CacheOpLoad, maxBackoffPeriod)
+
+	var loadUpdates, storeUpdates int
+	const ringSize = 4096
+	var metas [2]unix.PerfEventMmapPage
+	datas := [2][]byte{make([]byte, ringSize), make([]byte, ringSize)}
+
+	loadSpec := pebsReaderSpec{
+		cpu: 0, op: CacheOpLoad, rate: cp.rate,
+		updatePeriod:     func(uint64) error { loadUpdates++; return nil },
+		peerUpdatePeriod: func(uint64) error { storeUpdates++; return nil },
+	}
+	storeSpec := pebsReaderSpec{
+		cpu: 0, op: CacheOpStore, rate: cp.rate,
+		updatePeriod:     func(uint64) error { storeUpdates++; return nil },
+		peerUpdatePeriod: func(uint64) error { loadUpdates++; return nil },
+	}
+
+	// Ring 0 has newer load throttle (2.0s); Ring 1 has older store throttle (1.9s).
+	writeToSyntheticRing(&metas[0], datas[0], encodeTestThrottleRecord(perfRecordTypeThrottle, 2_000_000_000, 1, 1))
+	writeToSyntheticRing(&metas[1], datas[1], encodeTestThrottleRecord(perfRecordTypeThrottle, 1_900_000_000, 2, 2))
+
+	// Also append out-of-order samples (load at 3.5s, store at 1.5s) to verify monotonic accounting.
+	loadRaw := uint64((perfMemOpLoad << perfMemOpShift) | (perfMemLvlLocRAM << perfMemLvlShift))
+	storeRaw := uint64((perfMemOpStore << perfMemOpShift) | (perfMemLvlL3 << perfMemLvlShift))
+	writeToSyntheticRing(&metas[0], datas[0],
+		encodeTestPEBSSample(0x401000, 42, 101, 3_500_000_000, 0x1000, 0, []uint64{0x1}, 120, loadRaw))
+	writeToSyntheticRing(&metas[1], datas[1],
+		encodeTestPEBSSample(0x402000, 42, 101, 1_500_000_000, 0x2000, 0, []uint64{0x2}, 40, storeRaw))
+
+	poller := &pebsRingPoller{
+		rings: []pebsMmapRing{
+			{meta: &metas[0], data: datas[0], mask: ringSize - 1, spec: loadSpec},
+			{meta: &metas[1], data: datas[1], mask: ringSize - 1, spec: storeSpec},
+		},
+		scratch: make([]byte, pebsDefaultScratchSize),
+		batch:   make([]decodedPEBSRecord, 0, pebsDefaultBatchCap),
+	}
+
+	poller.sweepAndDispatch(cp)
+
+	assert.Equal(t, 0, loadUpdates, "saturated load stream must not update")
+	assert.Equal(t, 1, storeUpdates, "older store throttle after peer backoff must not double-backoff store")
+	assert.Equal(t, uint64(2*cacheMemStoresPeriod), cp.rate.CurrentPeriodForOp(0, CacheOpStore))
+	assert.Equal(t, uint64(2), cp.stats.ThrottleEvents.Load())
+	assert.Equal(t, uint64(2), cp.stats.PMIsReceived.Load())
 }

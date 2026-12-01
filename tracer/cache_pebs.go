@@ -11,7 +11,8 @@ import (
 	"sync/atomic"
 )
 
-// CacheLevel represents the memory hierarchy level decoded from Intel PERF_SAMPLE_DATA_SRC.
+// CacheLevel represents the memory hierarchy level decoded from Intel PERF_SAMPLE_DATA_SRC
+// with full NUMA local/remote distinction (Contract 1 v2).
 type CacheLevel uint8
 
 const (
@@ -19,51 +20,56 @@ const (
 	CacheLevelL1
 	CacheLevelL2
 	CacheLevelL3
-	CacheLevelDRAM
+	CacheLevelLocalDRAM
+	CacheLevelRemoteCache
+	CacheLevelRemoteDRAM
 )
 
 var cacheLevelNames = [...]string{
-	CacheLevelUnknown: "UNKNOWN",
-	CacheLevelL1:      "L1",
-	CacheLevelL2:      "L2",
-	CacheLevelL3:      "L3",
-	CacheLevelDRAM:    "DRAM",
+	CacheLevelUnknown:     "unknown",
+	CacheLevelL1:          "L1",
+	CacheLevelL2:          "L2",
+	CacheLevelL3:          "L3",
+	CacheLevelLocalDRAM:   "local_dram",
+	CacheLevelRemoteCache: "remote_cache",
+	CacheLevelRemoteDRAM:  "remote_dram",
 }
 
-// String returns the Contract 1 string encoding of the cache level.
+// String returns the Contract 1 v2 string encoding of mem.level.
 func (l CacheLevel) String() string {
 	if int(l) < len(cacheLevelNames) {
 		return cacheLevelNames[l]
 	}
-	return "UNKNOWN"
+	return "unknown"
 }
 
-// CacheSnoop represents the snoop status decoded from Intel PERF_SAMPLE_DATA_SRC.
+// CacheSnoop represents the architecture-neutral memory coherence state decoded
+// from hardware data source bits (Contract 1 v2 mem.coherence).
 type CacheSnoop uint8
 
 const (
 	CacheSnoopNone CacheSnoop = iota
-	CacheSnoopHit
-	CacheSnoopMiss
-	CacheSnoopHITM
+	CacheSnoopLocal
+	CacheSnoopPeerShared
+	CacheSnoopPeerModified
 )
 
 var cacheSnoopNames = [...]string{
-	CacheSnoopNone: "NONE",
-	CacheSnoopHit:  "HIT",
-	CacheSnoopMiss: "MISS",
-	CacheSnoopHITM: "HITM",
+	CacheSnoopNone:         "none",
+	CacheSnoopLocal:        "local",
+	CacheSnoopPeerShared:   "peer_shared",
+	CacheSnoopPeerModified: "peer_modified",
 }
 
-// String returns the Contract 1 string encoding of the snoop state.
+// String returns the Contract 1 v2 string encoding of mem.coherence.
 func (s CacheSnoop) String() string {
 	if int(s) < len(cacheSnoopNames) {
 		return cacheSnoopNames[s]
 	}
-	return "NONE"
+	return "none"
 }
 
-// CacheOp represents the memory operation decoded from Intel PERF_SAMPLE_DATA_SRC.
+// CacheOp represents the memory operation decoded from hardware data source bits.
 type CacheOp uint8
 
 const (
@@ -73,17 +79,17 @@ const (
 )
 
 var cacheOpNames = [...]string{
-	CacheOpUnknown: "UNKNOWN",
-	CacheOpLoad:    "LOAD",
-	CacheOpStore:   "STORE",
+	CacheOpUnknown: "unknown",
+	CacheOpLoad:    "load",
+	CacheOpStore:   "store",
 }
 
-// String returns the Contract 1 string encoding of the memory operation.
+// String returns the Contract 1 v2 string encoding of mem.op.
 func (o CacheOp) String() string {
 	if int(o) < len(cacheOpNames) {
 		return cacheOpNames[o]
 	}
-	return "UNKNOWN"
+	return "unknown"
 }
 
 // Linux UAPI perf_mem_data_src bitfield masks (include/uapi/linux/perf_event.h).
@@ -120,6 +126,13 @@ const (
 	perfMemLvlNumLFB   = 0x0c
 	perfMemLvlNumRAM   = 0x0d
 	perfMemLvlNumPMEM  = 0x0e
+
+	perfMemRemoteShift = 37
+	perfMemRemoteBit   = 0x01
+
+	perfMemSnoopXShift = 38
+	perfMemSnoopXMask  = 0x03
+	perfMemSnoopXPeer  = 0x02
 
 	sipKeyBytes      = 16
 	sipHalfKeyBytes  = 8
@@ -167,24 +180,35 @@ func decodeMemOp(raw uint64, defaultOp CacheOp) CacheOp {
 func decodeMemLevel(raw uint64) CacheLevel {
 	lvlBits := (raw >> perfMemLvlShift) & perfMemLvlMask
 	switch {
-	case lvlBits&(perfMemLvlLocRAM|perfMemLvlRemRAM1|perfMemLvlRemRAM2) != 0:
-		return CacheLevelDRAM
-	case lvlBits&(perfMemLvlL3|perfMemLvlRemCCE1|perfMemLvlRemCCE2) != 0:
+	case lvlBits&(perfMemLvlRemRAM1|perfMemLvlRemRAM2) != 0:
+		return CacheLevelRemoteDRAM
+	case lvlBits&perfMemLvlLocRAM != 0:
+		return CacheLevelLocalDRAM
+	case lvlBits&(perfMemLvlRemCCE1|perfMemLvlRemCCE2) != 0:
+		return CacheLevelRemoteCache
+	case lvlBits&perfMemLvlL3 != 0:
 		return CacheLevelL3
 	case lvlBits&perfMemLvlL2 != 0:
 		return CacheLevelL2
 	case lvlBits&(perfMemLvlL1|perfMemLvlLFB) != 0:
 		return CacheLevelL1
 	default:
-		return decodeMemLvlNum((raw >> perfMemLvlNumShift) & perfMemLvlNumMask)
+		isRemote := ((raw >> perfMemRemoteShift) & perfMemRemoteBit) != 0
+		return decodeMemLvlNum((raw>>perfMemLvlNumShift)&perfMemLvlNumMask, isRemote)
 	}
 }
 
-func decodeMemLvlNum(lvlNum uint64) CacheLevel {
+func decodeMemLvlNum(lvlNum uint64, isRemote bool) CacheLevel {
 	switch lvlNum {
 	case perfMemLvlNumRAM, perfMemLvlNumPMEM:
-		return CacheLevelDRAM
+		if isRemote {
+			return CacheLevelRemoteDRAM
+		}
+		return CacheLevelLocalDRAM
 	case perfMemLvlNumL3, perfMemLvlNumL4:
+		if isRemote {
+			return CacheLevelRemoteCache
+		}
 		return CacheLevelL3
 	case perfMemLvlNumL2:
 		return CacheLevelL2
@@ -197,13 +221,14 @@ func decodeMemLvlNum(lvlNum uint64) CacheLevel {
 
 func decodeMemSnoop(raw uint64) CacheSnoop {
 	snoopBits := (raw >> perfMemSnoopShift) & perfMemSnoopMask
+	snoopXBits := (raw >> perfMemSnoopXShift) & perfMemSnoopXMask
 	switch {
 	case snoopBits&perfMemSnoopHITM != 0:
-		return CacheSnoopHITM
-	case snoopBits&perfMemSnoopHit != 0:
-		return CacheSnoopHit
+		return CacheSnoopPeerModified
+	case snoopBits&perfMemSnoopHit != 0 || snoopXBits&perfMemSnoopXPeer != 0:
+		return CacheSnoopPeerShared
 	case snoopBits&perfMemSnoopMiss != 0:
-		return CacheSnoopMiss
+		return CacheSnoopLocal
 	default:
 		return CacheSnoopNone
 	}
@@ -402,6 +427,8 @@ type CacheStats struct {
 	BackoffEvents          atomic.Uint64
 	_                      [56]byte
 	ThrottleEvents         atomic.Uint64
+	_                      [56]byte
+	ReportQueueOverflows   atomic.Uint64
 	_                      [56]byte
 }
 
@@ -998,8 +1025,12 @@ func (r *RateController) CheckThrottleBackoffTarget(
 		targetIdx = peerIdx
 		targetPeriod = peerPeriod
 	}
-	if last := win.lastThrottleBackoffNS[targetIdx]; last != 0 && nowNS >= last && nowNS-last < r.windowNS {
-		return targetOp, targetPeriod, false
+	// Reject both in-window retries and late out-of-order timestamps (nowNS < last)
+	// so an older record from another ring can never bypass cooldown or rewind last.
+	if last := win.lastThrottleBackoffNS[targetIdx]; last != 0 {
+		if nowNS < last || nowNS-last < r.windowNS {
+			return targetOp, targetPeriod, false
+		}
 	}
 	win.lastThrottleBackoffNS[targetIdx] = nowNS
 	return targetOp, min(targetPeriod*2, r.maxPeriod), true

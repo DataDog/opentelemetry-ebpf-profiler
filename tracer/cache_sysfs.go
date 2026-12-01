@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -21,20 +22,56 @@ const (
 	iceLakeDTLBMissCfg        = 0x11d0
 	iceLakeTopdownSlotsCfg    = 0x0400
 	iceLakeTopdownRetiringCfg = 0x8000
-	iceLakeTopdownBEBoundCfg  = 0x8300
-	iceLakeTopdownFEBoundCfg  = 0x8200
 	iceLakeTopdownBadSpecCfg  = 0x8100
+	iceLakeTopdownFEBoundCfg  = 0x8200
+	iceLakeTopdownBEBoundCfg  = 0x8300
+	iceLakeTopdownFetchLatCfg = 0x8600
+	iceLakeTopdownMemBoundCfg = 0x8700
 
-	topdownCounterCount = 5
-	topdownIdxSlots     = 0
-	topdownIdxRetiring  = 1
-	topdownIdxBEBound   = 2
-	topdownIdxFEBound   = 3
-	topdownIdxBadSpec   = 4
-	pctScale            = 100.0
-	decimalBase         = 10
-	uint64BitSize       = 64
+	topdownCounterCount   = 5
+	topdownL2CounterCount = 7
+	topdownIdxSlots       = 0
+	topdownIdxRetiring    = 1
+	topdownIdxBEBound     = 2
+	topdownIdxFEBound     = 3
+	topdownIdxBadSpec     = 4
+	topdownIdxMemBound    = 5
+	topdownIdxFetchLat    = 6
+	pctScale              = 100.0
+	decimalBase           = 10
+	uint64BitSize         = 64
+
+	uarchBackendIntelPEBS = "intel_pebs"
 )
+
+// MicroarchBackend abstracts architecture-specific PMU capability discovery
+// and event resolution behind the Contract 1 v2 wire schema (Intel PEBS now;
+// AMD IBS and ARM64 SPE plug into the same contract).
+type MicroarchBackend interface {
+	Name() string
+	Supported() bool
+	ProbeCaps(sysfsRoot string) (PMUCaps, error)
+	ResolveEvents(sysfsRoot string) IceLakeEventSet
+}
+
+// IntelPEBSBackend implements MicroarchBackend for Intel Ice Lake+ PEBS + TMA L1/L2.
+type IntelPEBSBackend struct{}
+
+// Name returns the Contract 1 v2 uarch.backend identifier.
+func (IntelPEBSBackend) Name() string { return uarchBackendIntelPEBS }
+
+// Supported reports whether this host architecture supports Intel PEBS.
+func (IntelPEBSBackend) Supported() bool { return runtime.GOARCH == "amd64" }
+
+// ProbeCaps reads PMU capabilities from sysfs.
+func (IntelPEBSBackend) ProbeCaps(sysfsRoot string) (PMUCaps, error) {
+	return ReadPMUCaps(sysfsRoot)
+}
+
+// ResolveEvents resolves Intel PEBS and TMA L1/L2 event encodings from sysfs.
+func (IntelPEBSBackend) ResolveEvents(sysfsRoot string) IceLakeEventSet {
+	return ResolveIceLakeEvents(sysfsRoot)
+}
 
 // PMUCaps describes the host CPU PMU capabilities read from sysfs.
 type PMUCaps struct {
@@ -49,7 +86,7 @@ type RawPMUEvent struct {
 	Config1 uint64
 }
 
-// IceLakeEventSet holds the resolved PMU event encodings for cache profiling.
+// IceLakeEventSet holds the resolved PMU event encodings for microarchitecture profiling.
 type IceLakeEventSet struct {
 	MemLoads        RawPMUEvent
 	MemStores       RawPMUEvent
@@ -60,16 +97,26 @@ type IceLakeEventSet struct {
 	TopdownBEBound  RawPMUEvent
 	TopdownFEBound  RawPMUEvent
 	TopdownBadSpec  RawPMUEvent
+	TopdownMemBound RawPMUEvent
+	TopdownFetchLat RawPMUEvent
 	HasTopdown      bool
+	HasTopdownL2    bool
 }
 
-// TopdownSnapshot holds Level-1 Top-Down Microarchitecture Analysis percentages (0..100).
+// TopdownSnapshot holds Level-1 and optional Level-2 Top-Down Microarchitecture
+// Analysis percentages (0..100).
 type TopdownSnapshot struct {
-	RetiringPct float64
-	BEBoundPct  float64
-	FEBoundPct  float64
-	BadSpecPct  float64
-	Valid       bool
+	RetiringPct       float64
+	BEBoundPct        float64
+	FEBoundPct        float64
+	BadSpecPct        float64
+	MemBoundPct       float64
+	CoreBoundPct      float64
+	FetchLatencyPct   float64
+	FetchBandwidthPct float64
+	MaxLevel          int
+	Valid             bool
+	HasL2             bool
 }
 
 // ReadPMUCaps reads /sys/bus/event_source/devices/cpu/caps/{pmu_name,max_precise}.
@@ -158,6 +205,8 @@ func DefaultIceLakeEvents() IceLakeEventSet {
 		TopdownBEBound:  RawPMUEvent{Name: "topdown-be-bound", Config: iceLakeTopdownBEBoundCfg},
 		TopdownFEBound:  RawPMUEvent{Name: "topdown-fe-bound", Config: iceLakeTopdownFEBoundCfg},
 		TopdownBadSpec:  RawPMUEvent{Name: "topdown-bad-spec", Config: iceLakeTopdownBadSpecCfg},
+		TopdownMemBound: RawPMUEvent{Name: "topdown-mem-bound", Config: iceLakeTopdownMemBoundCfg},
+		TopdownFetchLat: RawPMUEvent{Name: "topdown-fetch-lat", Config: iceLakeTopdownFetchLatCfg},
 	}
 }
 
@@ -215,27 +264,58 @@ func resolveTopdownEvents(evDir string, set *IceLakeEventSet) {
 		*tgt.dst = resolved[i]
 	}
 	set.HasTopdown = true
+
+	memCfg, okMem := readSysfsEvent(evDir, "topdown-mem-bound")
+	fetchCfg, okFetch := readSysfsEvent(evDir, "topdown-fetch-lat")
+	if okMem && okFetch {
+		set.TopdownMemBound.Config = memCfg
+		set.TopdownFetchLat.Config = fetchCfg
+		set.HasTopdownL2 = true
+	}
 }
 
 // ComputeTopdownDeltas computes normalized 0..100 Top-Down Level 1 percentages
 // from two consecutive [slots, retiring, be-bound, fe-bound, bad-spec] readings.
 func ComputeTopdownDeltas(prev, curr [topdownCounterCount]uint64) TopdownSnapshot {
+	var p, c [topdownL2CounterCount]uint64
+	copy(p[:], prev[:])
+	copy(c[:], curr[:])
+	return ComputeTopdownDeltasL2(p, c, false)
+}
+
+// ComputeTopdownDeltasL2 computes normalized 0..100 Top-Down Level 1 and (when hasL2)
+// Level 2 percentages from consecutive [slots, retiring, be-bound, fe-bound, bad-spec,
+// mem-bound, fetch-lat] readings. Core Bound and Fetch Bandwidth are derived strictly as
+// max(0, Backend Bound - Memory Bound) and max(0, Frontend Bound - Fetch Latency).
+func ComputeTopdownDeltasL2(prev, curr [topdownL2CounterCount]uint64, hasL2 bool) TopdownSnapshot {
 	if curr[topdownIdxSlots] <= prev[topdownIdxSlots] {
 		return TopdownSnapshot{}
 	}
 	calc := topdownCalc{prev: prev, curr: curr, dSlots: float64(curr[topdownIdxSlots] - prev[topdownIdxSlots])}
-	return TopdownSnapshot{
+	snap := TopdownSnapshot{
 		RetiringPct: calc.pct(topdownIdxRetiring),
 		BEBoundPct:  calc.pct(topdownIdxBEBound),
 		FEBoundPct:  calc.pct(topdownIdxFEBound),
 		BadSpecPct:  calc.pct(topdownIdxBadSpec),
+		MaxLevel:    1,
 		Valid:       true,
 	}
+	if hasL2 {
+		memBound := calc.pct(topdownIdxMemBound)
+		fetchLat := calc.pct(topdownIdxFetchLat)
+		snap.MemBoundPct = memBound
+		snap.CoreBoundPct = max(0.0, snap.BEBoundPct-memBound)
+		snap.FetchLatencyPct = fetchLat
+		snap.FetchBandwidthPct = max(0.0, snap.FEBoundPct-fetchLat)
+		snap.MaxLevel = 2
+		snap.HasL2 = true
+	}
+	return snap
 }
 
 type topdownCalc struct {
-	prev   [topdownCounterCount]uint64
-	curr   [topdownCounterCount]uint64
+	prev   [topdownL2CounterCount]uint64
+	curr   [topdownL2CounterCount]uint64
 	dSlots float64
 }
 

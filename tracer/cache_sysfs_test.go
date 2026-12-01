@@ -44,11 +44,24 @@ func TestReadPMUCapsAndResolveEvents(t *testing.T) {
 
 	evSet := ResolveIceLakeEvents(root)
 	assert.True(t, evSet.HasTopdown)
+	assert.False(t, evSet.HasTopdownL2, "L2 must be false when topdown-mem-bound/fetch-lat are absent")
 	assert.Equal(t, uint64(0x01cd), evSet.MemLoads.Config)
 	assert.Equal(t, uint64(30), evSet.MemLoads.Config1)
 	assert.Equal(t, uint64(0x82d0), evSet.MemStores.Config)
 	assert.Equal(t, uint64(0x0400), evSet.TopdownSlots.Config)
 	assert.Equal(t, uint64(0x8300), evSet.TopdownBEBound.Config)
+
+	// Adding TMA L2 sysfs files enables HasTopdownL2.
+	require.NoError(t, os.WriteFile(filepath.Join(evDir, "topdown-mem-bound"), []byte("event=0x00,umask=0x87\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(evDir, "topdown-fetch-lat"), []byte("event=0x00,umask=0x86\n"), 0o600))
+	evSetL2 := ResolveIceLakeEvents(root)
+	assert.True(t, evSetL2.HasTopdown)
+	assert.True(t, evSetL2.HasTopdownL2)
+	assert.Equal(t, uint64(0x8700), evSetL2.TopdownMemBound.Config)
+	assert.Equal(t, uint64(0x8600), evSetL2.TopdownFetchLat.Config)
+
+	var backend MicroarchBackend = IntelPEBSBackend{}
+	assert.Equal(t, "intel_pebs", backend.Name())
 }
 
 func TestComputeTopdownDeltas(t *testing.T) {
@@ -56,6 +69,8 @@ func TestComputeTopdownDeltas(t *testing.T) {
 	curr := [5]uint64{2000, 380, 660, 230, 130}
 	snap := ComputeTopdownDeltas(prev, curr)
 	require.True(t, snap.Valid)
+	assert.Equal(t, 1, snap.MaxLevel)
+	assert.False(t, snap.HasL2)
 	assert.InDelta(t, 28.0, snap.RetiringPct, 0.01)
 	assert.InDelta(t, 46.0, snap.BEBoundPct, 0.01)
 	assert.InDelta(t, 18.0, snap.FEBoundPct, 0.01)
@@ -63,6 +78,30 @@ func TestComputeTopdownDeltas(t *testing.T) {
 
 	// Zero or wrapped slots delta returns invalid snapshot.
 	assert.False(t, ComputeTopdownDeltas(curr, curr).Valid)
+}
+
+func TestComputeTopdownDeltasL2(t *testing.T) {
+	prev := [topdownL2CounterCount]uint64{1000, 100, 200, 50, 50, 100, 20}
+	curr := [topdownL2CounterCount]uint64{2000, 380, 660, 230, 130, 475, 150}
+	snap := ComputeTopdownDeltasL2(prev, curr, true)
+	require.True(t, snap.Valid)
+	assert.True(t, snap.HasL2)
+	assert.Equal(t, 2, snap.MaxLevel)
+	assert.InDelta(t, 28.0, snap.RetiringPct, 0.01)
+	assert.InDelta(t, 46.0, snap.BEBoundPct, 0.01)
+	assert.InDelta(t, 18.0, snap.FEBoundPct, 0.01)
+	assert.InDelta(t, 8.0, snap.BadSpecPct, 0.01)
+	assert.InDelta(t, 37.5, snap.MemBoundPct, 0.01)
+	assert.InDelta(t, 8.5, snap.CoreBoundPct, 0.01)
+	assert.InDelta(t, 13.0, snap.FetchLatencyPct, 0.01)
+	assert.InDelta(t, 5.0, snap.FetchBandwidthPct, 0.01)
+
+	// Clamping: mem_bound > be_bound clamps core_bound to 0.
+	overCurr := [topdownL2CounterCount]uint64{2000, 380, 400, 100, 50, 500, 200}
+	clamped := ComputeTopdownDeltasL2(prev, overCurr, true)
+	require.True(t, clamped.Valid)
+	assert.Equal(t, 0.0, clamped.CoreBoundPct)
+	assert.Equal(t, 0.0, clamped.FetchBandwidthPct)
 }
 
 func TestReadTHPPercent(t *testing.T) {

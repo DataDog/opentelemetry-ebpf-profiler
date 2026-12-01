@@ -20,34 +20,66 @@ func TestDecodeDataSrc(t *testing.T) {
 		wantOp    CacheOp
 	}{
 		{
-			name:      "L1 load hit",
+			name:      "L1 load peer_shared",
 			raw:       (perfMemOpLoad << perfMemOpShift) | (perfMemLvlL1 << perfMemLvlShift) | (perfMemSnoopHit << perfMemSnoopShift),
 			defaultOp: CacheOpLoad,
 			wantLvl:   CacheLevelL1,
-			wantSnoop: CacheSnoopHit,
+			wantSnoop: CacheSnoopPeerShared,
 			wantOp:    CacheOpLoad,
 		},
 		{
-			name:      "DRAM load snoop miss",
+			name:      "local_dram load local coherence",
 			raw:       (perfMemOpLoad << perfMemOpShift) | (perfMemLvlLocRAM << perfMemLvlShift) | (perfMemSnoopMiss << perfMemSnoopShift),
 			defaultOp: CacheOpLoad,
-			wantLvl:   CacheLevelDRAM,
-			wantSnoop: CacheSnoopMiss,
+			wantLvl:   CacheLevelLocalDRAM,
+			wantSnoop: CacheSnoopLocal,
 			wantOp:    CacheOpLoad,
 		},
 		{
-			name:      "L3 HITM store",
+			name:      "remote_dram NUMA load",
+			raw:       (perfMemOpLoad << perfMemOpShift) | (perfMemLvlRemRAM1 << perfMemLvlShift) | (perfMemSnoopMiss << perfMemSnoopShift),
+			defaultOp: CacheOpLoad,
+			wantLvl:   CacheLevelRemoteDRAM,
+			wantSnoop: CacheSnoopLocal,
+			wantOp:    CacheOpLoad,
+		},
+		{
+			name:      "remote_cache NUMA load",
+			raw:       (perfMemOpLoad << perfMemOpShift) | (perfMemLvlRemCCE1 << perfMemLvlShift) | (perfMemSnoopHit << perfMemSnoopShift),
+			defaultOp: CacheOpLoad,
+			wantLvl:   CacheLevelRemoteCache,
+			wantSnoop: CacheSnoopPeerShared,
+			wantOp:    CacheOpLoad,
+		},
+		{
+			name:      "L3 peer_modified store",
 			raw:       (perfMemOpStore << perfMemOpShift) | (perfMemLvlL3 << perfMemLvlShift) | (perfMemSnoopHITM << perfMemSnoopShift),
 			defaultOp: CacheOpLoad,
 			wantLvl:   CacheLevelL3,
-			wantSnoop: CacheSnoopHITM,
+			wantSnoop: CacheSnoopPeerModified,
 			wantOp:    CacheOpStore,
 		},
 		{
-			name:      "lvlnum RAM fallback",
+			name:      "lvlnum local RAM fallback",
 			raw:       (perfMemLvlNumRAM << perfMemLvlNumShift),
 			defaultOp: CacheOpLoad,
-			wantLvl:   CacheLevelDRAM,
+			wantLvl:   CacheLevelLocalDRAM,
+			wantSnoop: CacheSnoopNone,
+			wantOp:    CacheOpLoad,
+		},
+		{
+			name:      "lvlnum remote RAM fallback",
+			raw:       (perfMemLvlNumRAM << perfMemLvlNumShift) | (perfMemRemoteBit << perfMemRemoteShift),
+			defaultOp: CacheOpLoad,
+			wantLvl:   CacheLevelRemoteDRAM,
+			wantSnoop: CacheSnoopNone,
+			wantOp:    CacheOpLoad,
+		},
+		{
+			name:      "lvlnum remote L3 fallback",
+			raw:       (perfMemLvlNumL3 << perfMemLvlNumShift) | (perfMemRemoteBit << perfMemRemoteShift),
+			defaultOp: CacheOpLoad,
+			wantLvl:   CacheLevelRemoteCache,
 			wantSnoop: CacheSnoopNone,
 			wantOp:    CacheOpLoad,
 		},
@@ -98,8 +130,8 @@ func TestLineHasherCacheLineGranularity(t *testing.T) {
 	assert.NotEqual(t, hp1, hp3)
 
 	// CacheOpUnknown string encoding must be "UNKNOWN".
-	assert.Equal(t, "UNKNOWN", CacheOpUnknown.String())
-	assert.Equal(t, "UNKNOWN", CacheOp(99).String())
+	assert.Equal(t, "unknown", CacheOpUnknown.String())
+	assert.Equal(t, "unknown", CacheOp(99).String())
 
 	// Ephemeral key generation works.
 	randHasher, err := NewLineHasher()
@@ -132,8 +164,8 @@ func TestPEBSCorrelatorMatchExpiryAndFallback(t *testing.T) {
 	// Match within 100µs window succeeds once.
 	meta, ok := corr.MatchTrace(TraceMatchQuery{CPU: 1, PID: 42, TID: 42, KtimeNS: 1_050_000, LeafIP: 0x401000, Op: CacheOpLoad})
 	require.True(t, ok)
-	assert.Equal(t, CacheLevelDRAM, meta.Level)
-	assert.Equal(t, CacheSnoopHITM, meta.Snoop)
+	assert.Equal(t, CacheLevelLocalDRAM, meta.Level)
+	assert.Equal(t, CacheSnoopPeerModified, meta.Snoop)
 	assert.Equal(t, uint32(198), meta.LatencyCycles)
 	assert.Equal(t, hasher.HashAddrPID(42, 0xdeadbeef00), meta.LineHash)
 	assert.Equal(t, uint64(1), stats.CorrelatedHits.Load())

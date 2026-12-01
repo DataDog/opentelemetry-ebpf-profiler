@@ -74,19 +74,19 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 	// Register Contract 1 cache origins.
 	origins := &originRegistry{}
 	loadType := &samples.TypeMetadata{
-		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		SampleType: "uarch_memory_load_latency", SampleUnit: "cycles", ReportValues: true,
 		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	storeType := &samples.TypeMetadata{
-		SampleType: "cache_snoop_hitm", SampleUnit: "count", ReportValues: true,
+		SampleType: "uarch_memory_store_samples", SampleUnit: "count", ReportValues: true,
 		Period: cacheMemStoresPeriod, PMUEvent: "mem-stores", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	l1iType := &samples.TypeMetadata{
-		SampleType: "cache_l1i_misses", SampleUnit: "count", ReportValues: true,
+		SampleType: "uarch_icache_misses", SampleUnit: "count", ReportValues: true,
 		PMUEvent: "FRONTEND_RETIRED.L1I_MISS", PreciseIP: cacheL1IMaxPrecise,
 	}
 	dtlbType := &samples.TypeMetadata{
-		SampleType: "cache_dtlb_misses", SampleUnit: "count", ReportValues: true,
+		SampleType: "uarch_dtlb_misses", SampleUnit: "count", ReportValues: true,
 		PMUEvent: "MEM_INST_RETIRED.STLB_MISS_LOADS", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	loadOrigin, err := origins.Register(loadType)
@@ -110,7 +110,9 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 	}
 	cp.state.caps = PMUCaps{Model: "icelake", MaxPrecise: 3}
 	cp.state.topdown = TopdownSnapshot{
-		RetiringPct: 28.0, BEBoundPct: 46.0, FEBoundPct: 18.0, BadSpecPct: 8.0, Valid: true,
+		RetiringPct: 28.0, BEBoundPct: 46.0, FEBoundPct: 18.0, BadSpecPct: 8.0,
+		MemBoundPct: 37.5, CoreBoundPct: 8.5, FetchLatencyPct: 13.0, FetchBandwidthPct: 5.0,
+		MaxLevel: 2, Valid: true, HasL2: true,
 	}
 	cp.state.active = true
 	// Register PID 42 and populate THP cache off the hot path (F-7).
@@ -189,19 +191,31 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 	require.GreaterOrEqual(t, profiles.ResourceProfiles().Len(), 1)
 	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
 
-	pmuModel, ok := rAttrs.Get("cache.pmu.model")
+	backend, ok := rAttrs.Get("uarch.backend")
+	require.True(t, ok)
+	assert.Equal(t, "intel_pebs", backend.Str())
+
+	pmuModel, ok := rAttrs.Get("uarch.pmu_model")
 	require.True(t, ok)
 	assert.Equal(t, "icelake", pmuModel.Str())
 
-	maxPrec, ok := rAttrs.Get("cache.pmu.max_precise")
+	tmaMaxLevel, ok := rAttrs.Get("uarch.tma.max_level")
 	require.True(t, ok)
-	assert.Equal(t, int64(3), maxPrec.Int())
+	assert.Equal(t, int64(2), tmaMaxLevel.Int())
 
-	beBound, ok := rAttrs.Get("cache.topdown.be_bound_pct")
+	beBound, ok := rAttrs.Get("uarch.tma.backend_bound_pct")
 	require.True(t, ok)
 	assert.InDelta(t, 46.0, beBound.Double(), 0.001)
 
-	thpPct, ok := rAttrs.Get("cache.thp.anon_hugepages_pct")
+	memBound, ok := rAttrs.Get("uarch.tma.memory_bound_pct")
+	require.True(t, ok)
+	assert.InDelta(t, 37.5, memBound.Double(), 0.001)
+
+	coreBound, ok := rAttrs.Get("uarch.tma.core_bound_pct")
+	require.True(t, ok)
+	assert.InDelta(t, 8.5, coreBound.Double(), 0.001)
+
+	thpPct, ok := rAttrs.Get("memory.thp.anon_hugepages_pct")
 	require.True(t, ok)
 	assert.InDelta(t, 4.0, thpPct.Double(), 0.001)
 
@@ -231,34 +245,37 @@ func TestCachePipelineEndToEndOTLP(t *testing.T) {
 			}
 
 			switch st {
-			case "cache_load_latency":
+			case "uarch_memory_load_latency":
 				if val == 198 {
 					foundCorrelatedLoad = true
-					assert.Equal(t, "DRAM", attrs["cache.level"])
-					assert.Equal(t, "HITM", attrs["cache.snoop"])
-					assert.Equal(t, "LOAD", attrs["cache.op"])
-					assert.Equal(t, "128", attrs["cache.latency_cycles"])
-					assert.Equal(t, wantLineHash, attrs["cache.line_hash"])
-					assert.Equal(t, "3", attrs["cache.cpu_id"])
+					assert.Equal(t, "local_dram", attrs["mem.level"])
+					assert.Equal(t, "peer_modified", attrs["mem.coherence"])
+					assert.Equal(t, "load", attrs["mem.op"])
+					assert.Equal(t, "128", attrs["mem.latency_cycles"])
+					assert.Equal(t, wantLineHash, attrs["mem.line_hash"])
+					assert.Equal(t, "3", attrs["cpu.id"])
 				} else if val == 222 {
 					foundFallbackLoad = true
-					assert.Equal(t, "DRAM", attrs["cache.level"])
-					assert.Equal(t, "HITM", attrs["cache.snoop"])
-					assert.Equal(t, "1", attrs["cache.cpu_id"])
+					assert.Equal(t, "local_dram", attrs["mem.level"])
+					assert.Equal(t, "peer_modified", attrs["mem.coherence"])
+					assert.Equal(t, "1", attrs["cpu.id"])
 				}
-			case "cache_snoop_hitm", "cache_l1i_misses", "cache_dtlb_misses":
+			case "uarch_memory_store_samples", "uarch_icache_misses", "uarch_dtlb_misses":
 				assert.Equal(t, int64(1), val)
 			}
 		}
 	}
 
-	assert.True(t, foundCorrelatedLoad, "expected correlated cache_load_latency sample with value=198")
-	assert.True(t, foundFallbackLoad, "expected fallback cache_load_latency sample with value=222")
+	assert.True(t, foundCorrelatedLoad, "expected correlated uarch_memory_load_latency sample with value=198")
+	assert.True(t, foundFallbackLoad, "expected fallback uarch_memory_load_latency sample with value=222")
 }
 
 func TestHandlePEBSRecordPerCPUPeriodUpdate(t *testing.T) {
 	cp, err := NewCacheProfiler(4)
 	require.NoError(t, err)
+
+	var clockNS uint64
+	cp.clock = func() uint64 { return clockNS }
 
 	// 1. Failed UpdatePeriod ioctl must NOT mutate period or increment BackoffEvents (F-6).
 	failSpec := pebsReaderSpec{
@@ -270,12 +287,12 @@ func TestHandlePEBSRecordPerCPUPeriodUpdate(t *testing.T) {
 		},
 	}
 	for i := range 1001 {
-		ts := uint64(1_000_000_000)
+		clockNS = 1_000_000_000
 		if i == 1000 {
-			ts = 6_000_000_000
+			clockNS = 6_000_000_000
 		}
 		cp.handlePEBSRecord(&perf.SampleRecord{
-			Time: ts, IP: 0x401000, Addr: 0x1000, Weight: 50, Pid: 10, Tid: 10, CPU: 1,
+			Time: clockNS, IP: 0x401000, Addr: 0x1000, Weight: 50, Pid: 10, Tid: 10, CPU: 1,
 		}, failSpec)
 	}
 	assert.Equal(t, uint64(cacheMemLoadsPeriod), cp.rate.CurrentPeriodForOp(1, CacheOpLoad))
@@ -293,12 +310,12 @@ func TestHandlePEBSRecordPerCPUPeriodUpdate(t *testing.T) {
 		},
 	}
 	for i := range 1001 {
-		ts := uint64(1_000_000_000)
+		clockNS = 1_000_000_000
 		if i == 1000 {
-			ts = 6_000_000_000
+			clockNS = 6_000_000_000
 		}
 		cp.handlePEBSRecord(&perf.SampleRecord{
-			Time: ts, IP: 0x401000, Addr: 0x1000, Weight: 50, Pid: 10, Tid: 10, CPU: 2,
+			Time: clockNS, IP: 0x401000, Addr: 0x1000, Weight: 50, Pid: 10, Tid: 10, CPU: 2,
 		}, spec)
 	}
 	require.Equal(t, []uint64{2 * cacheMemLoadsPeriod}, updatedPeriods)
@@ -348,7 +365,7 @@ func TestCachePipelineTraceFirstNoDuplicate(t *testing.T) {
 
 	origins := &originRegistry{}
 	loadType := &samples.TypeMetadata{
-		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		SampleType: "uarch_memory_load_latency", SampleUnit: "cycles", ReportValues: true,
 		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	loadOrigin, err := origins.Register(loadType)
@@ -518,7 +535,7 @@ func TestCacheResourceAttrsDoNotFlapOnCPUClockTrace(t *testing.T) {
 	defer rep.Stop()
 
 	loadType := &samples.TypeMetadata{
-		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		SampleType: "uarch_memory_load_latency", SampleUnit: "cycles", ReportValues: true,
 		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	cpuType := &samples.TypeMetadata{
@@ -529,7 +546,7 @@ func TestCacheResourceAttrsDoNotFlapOnCPUClockTrace(t *testing.T) {
 	trace.Frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x401000})
 
 	cacheRes := attribute.NewSet(samples.CacheResourceAttrs(samples.CacheResourceInfo{
-		PMUModel: "icelake", MaxPrecise: 3, BEBoundPct: 42.0, HasTopdown: true,
+		Backend: "intel_pebs", PMUModel: "icelake", TMAMaxLevel: 1, BEBoundPct: 42.0, HasTopdown: true,
 	})...)
 
 	// 1. Report cache trace with cache.* resource attrs.
@@ -563,7 +580,7 @@ func TestCacheResourceAttrsDoNotFlapOnCPUClockTrace(t *testing.T) {
 	}
 
 	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
-	pmuModel, ok := rAttrs.Get("cache.pmu.model")
+	pmuModel, ok := rAttrs.Get("uarch.pmu_model")
 	require.True(t, ok, "CPUClock trace must not clobber cache.pmu.model (N-4)")
 	assert.Equal(t, "icelake", pmuModel.Str())
 	svc, ok := rAttrs.Get("service.name")
@@ -595,7 +612,7 @@ func TestCacheResourceAttrsPreservedOnClearedBaseContext(t *testing.T) {
 	defer rep.Stop()
 
 	loadType := &samples.TypeMetadata{
-		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		SampleType: "uarch_memory_load_latency", SampleUnit: "cycles", ReportValues: true,
 		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	cpuType := &samples.TypeMetadata{
@@ -606,7 +623,7 @@ func TestCacheResourceAttrsPreservedOnClearedBaseContext(t *testing.T) {
 	trace.Frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x401000})
 
 	cacheAttrs := samples.CacheResourceAttrs(samples.CacheResourceInfo{
-		PMUModel: "icelake", MaxPrecise: 3, BEBoundPct: 42.0, HasTopdown: true,
+		Backend: "intel_pebs", PMUModel: "icelake", TMAMaxLevel: 1, BEBoundPct: 42.0, HasTopdown: true,
 	})
 
 	// 1. Report cache trace with both base service.name and cache.* attrs.
@@ -643,7 +660,7 @@ func TestCacheResourceAttrsPreservedOnClearedBaseContext(t *testing.T) {
 	}
 
 	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
-	pmuModel, ok := rAttrs.Get("cache.pmu.model")
+	pmuModel, ok := rAttrs.Get("uarch.pmu_model")
 	require.True(t, ok, "cleared base context must preserve cache.pmu.model")
 	assert.Equal(t, "icelake", pmuModel.Str())
 	_, hasOldSvc := rAttrs.Get("service.name")
@@ -682,7 +699,7 @@ func TestCacheResourceAttrsRefreshMidWindowOnGenChange(t *testing.T) {
 	defer rep.Stop()
 
 	loadType := &samples.TypeMetadata{
-		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		SampleType: "uarch_memory_load_latency", SampleUnit: "cycles", ReportValues: true,
 		Period: cacheMemLoadsPeriod, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: cacheMaxPEBSPrecise,
 	}
 	trace := &libpf.Trace{}
@@ -732,10 +749,10 @@ func TestCacheResourceAttrsRefreshMidWindowOnGenChange(t *testing.T) {
 	}
 
 	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
-	thp, ok := rAttrs.Get("cache.thp.anon_hugepages_pct")
+	thp, ok := rAttrs.Get("memory.thp.anon_hugepages_pct")
 	require.True(t, ok, "THP attr must update mid-window after refresh")
 	assert.InDelta(t, 25.0, thp.Double(), 0.01)
-	be, ok := rAttrs.Get("cache.topdown.be_bound_pct")
+	be, ok := rAttrs.Get("uarch.tma.backend_bound_pct")
 	require.True(t, ok, "topdown attr must update mid-window after tick")
 	assert.InDelta(t, 45.0, be.Double(), 0.01)
 }
@@ -852,12 +869,12 @@ func TestResourceAttrsWithGenForPIDZeroAllocSteadyState(t *testing.T) {
 	_, _ = cp.ResourceAttrsWithGenForPID(42)
 	cp.RefreshTHPCache(time.Now())
 	attrs, gen := cp.ResourceAttrsWithGenForPID(42)
-	require.Len(t, attrs, 7)
+	require.Len(t, attrs, 8)
 	require.NotZero(t, gen)
 
 	allocs := testing.AllocsPerRun(100, func() {
 		a, g := cp.ResourceAttrsWithGenForPID(42)
-		if len(a) != 7 || g != gen {
+		if len(a) != 8 || g != gen {
 			t.Fatal("unexpected snapshot change")
 		}
 	})
@@ -866,8 +883,8 @@ func TestResourceAttrsWithGenForPIDZeroAllocSteadyState(t *testing.T) {
 
 func testDRAMHitmMeta(latency uint32) *samples.CacheAttrMeta {
 	m := samples.NewCacheAttrMeta(
-		samples.CacheLevelCodeDRAM,
-		samples.CacheSnoopCodeHITM,
+		samples.CacheLevelCodeLocalDRAM,
+		samples.CacheCoherenceCodePeerModified,
 		samples.CacheOpCodeLoad,
 		latency,
 		0,

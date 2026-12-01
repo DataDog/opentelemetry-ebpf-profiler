@@ -39,9 +39,98 @@ const (
 	pebsEpollTimeoutMS     = 100
 	pebsEpollMaxEvents     = 64
 	pebsWakeupSentinelFD   = -1
-	pebsDefaultScratchSize = 4096
-	pebsDefaultBatchCap    = 128
+	pebsDefaultScratchSize    = 4096
+	pebsDefaultBatchCap       = 128
+	defaultPEBSReportQueueCap = 4096
 )
+
+type pebsReportKind uint8
+
+const (
+	pebsReportMatched pebsReportKind = iota + 1
+	pebsReportFallback
+)
+
+// pebsReportItem is a value-copied handoff item sent over a bounded buffered channel
+// so blocking reporting callbacks (e.g. pmTraceMu contention) never stall epoll ring draining.
+type pebsReportItem struct {
+	kind     pebsReportKind
+	matched  MatchedTrace
+	fallback PEBSFallback
+}
+
+type pebsReportDispatcher struct {
+	ch         chan pebsReportItem
+	onMatched  func(MatchedTrace)
+	onFallback func(PEBSFallback)
+	stats      *CacheStats
+}
+
+func newPEBSReportDispatcher(
+	capacity int,
+	onMatched func(MatchedTrace),
+	onFallback func(PEBSFallback),
+	stats *CacheStats,
+) *pebsReportDispatcher {
+	if capacity < 1 {
+		capacity = defaultPEBSReportQueueCap
+	}
+	return &pebsReportDispatcher{
+		ch:         make(chan pebsReportItem, capacity),
+		onMatched:  onMatched,
+		onFallback: onFallback,
+		stats:      stats,
+	}
+}
+
+func (d *pebsReportDispatcher) enqueueMatched(mt MatchedTrace) {
+	if d == nil || d.onMatched == nil {
+		return
+	}
+	select {
+	case d.ch <- pebsReportItem{kind: pebsReportMatched, matched: mt}:
+	default:
+		if d.stats != nil {
+			d.stats.ReportQueueOverflows.Add(1)
+		}
+	}
+}
+
+func (d *pebsReportDispatcher) enqueueFallback(fb PEBSFallback) {
+	if d == nil || d.onFallback == nil {
+		return
+	}
+	select {
+	case d.ch <- pebsReportItem{kind: pebsReportFallback, fallback: fb}:
+	default:
+		if d.stats != nil {
+			d.stats.ReportQueueOverflows.Add(1)
+		}
+	}
+}
+
+func (d *pebsReportDispatcher) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case item, ok := <-d.ch:
+			if !ok {
+				return
+			}
+			switch item.kind {
+			case pebsReportMatched:
+				if d.onMatched != nil {
+					d.onMatched(item.matched)
+				}
+			case pebsReportFallback:
+				if d.onFallback != nil {
+					d.onFallback(item.fallback)
+				}
+			}
+		}
+	}
+}
 
 // decodedPEBSRecord holds a value-copied perf record decoded out of an mmap ring
 // so Data_tail can be published before invoking callbacks that may contend on pmTraceMu.
@@ -67,10 +156,11 @@ type pebsMmapRing struct {
 // record decoding. This avoids go-perf's per-event MapRingNumPages goroutine
 // that pins 1 OS thread per perf FD in raw unix.Ppoll.
 type pebsRingPoller struct {
-	epollFD int
-	rings   []pebsMmapRing
-	scratch []byte
-	batch   []decodedPEBSRecord
+	epollFD        int
+	epollTimeoutMS int
+	rings          []pebsMmapRing
+	scratch        []byte
+	batch          []decodedPEBSRecord
 
 	wakeMu   sync.Mutex
 	wakeupFD int
@@ -93,11 +183,12 @@ func newPEBSRingPoller(specs []pebsReaderSpec, dataPages int) (*pebsRingPoller, 
 	}
 
 	p := &pebsRingPoller{
-		epollFD:  epollFD,
-		wakeupFD: wakeupFD,
-		rings:    make([]pebsMmapRing, 0, len(specs)),
-		scratch:  make([]byte, pebsDefaultScratchSize),
-		batch:    make([]decodedPEBSRecord, 0, pebsDefaultBatchCap),
+		epollFD:        epollFD,
+		epollTimeoutMS: pebsEpollTimeoutMS,
+		wakeupFD:       wakeupFD,
+		rings:          make([]pebsMmapRing, 0, len(specs)),
+		scratch:        make([]byte, pebsDefaultScratchSize),
+		batch:          make([]decodedPEBSRecord, 0, pebsDefaultBatchCap),
 	}
 
 	if err := unix.EpollCtl(epollFD, unix.EPOLL_CTL_ADD, wakeupFD, &unix.EpollEvent{
@@ -232,15 +323,19 @@ func (p *pebsRingPoller) run(ctx context.Context, cp *CacheProfiler) {
 		}
 	}()
 
+	timeoutMS := p.epollTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = pebsEpollTimeoutMS
+	}
 	events := make([]unix.EpollEvent, pebsEpollMaxEvents)
 	lastSweep := time.Now()
-	const sweepInterval = pebsEpollTimeoutMS * time.Millisecond
+	sweepInterval := time.Duration(timeoutMS) * time.Millisecond
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		n, err := unix.EpollWait(p.epollFD, events, pebsEpollTimeoutMS)
+		n, err := unix.EpollWait(p.epollFD, events, timeoutMS)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) {
 				continue

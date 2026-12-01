@@ -422,9 +422,9 @@ func TestHandleLeafIPTraceSymbolizesMapping(t *testing.T) {
 
 	trace := pm.HandleLeafIPTrace(
 		42, 101, 1_000_000, 3, 0x7f0000001234,
-		&samples.TypeMetadata{SampleType: "cache_load_latency", SampleUnit: "cycles"},
+		&samples.TypeMetadata{SampleType: "uarch_memory_load_latency", SampleUnit: "cycles"},
 		func() *samples.CacheAttrMeta {
-			m := samples.NewCacheAttrMeta(samples.CacheLevelCodeDRAM, samples.CacheSnoopCodeHITM, samples.CacheOpCodeLoad, 210, 0, 3)
+			m := samples.NewCacheAttrMeta(samples.CacheLevelCodeLocalDRAM, samples.CacheCoherenceCodePeerModified, samples.CacheOpCodeLoad, 210, 0, 3)
 			return &m
 		}(),
 		210, nil, 0,

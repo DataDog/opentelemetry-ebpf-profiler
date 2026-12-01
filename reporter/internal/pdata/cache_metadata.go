@@ -29,9 +29,10 @@ func setProfileHeader(
 	}
 	if profileType.PMUEvent != "" {
 		attrMgr.AppendOptionalString(profile.AttributeIndices(),
-			samples.AttrCachePMUEvent, profileType.PMUEvent)
-		attrMgr.AppendInt(profile.AttributeIndices(),
-			samples.AttrCachePreciseIP, profileType.EffectivePreciseIP())
+			samples.AttrUarchPMUEvent, profileType.PMUEvent)
+		attrMgr.AppendOptionalString(profile.AttributeIndices(),
+			samples.AttrUarchAttributionPrecision,
+			samples.AttributionPrecision(profileType.EffectivePreciseIP()))
 	}
 	st := profile.SampleType()
 	st.SetTypeStrindex(stringSet.Add(profileType.SampleType))

@@ -21,26 +21,38 @@ func buildContract1TestProfiles(t *testing.T) pprofile.Profiles {
 	require.NoError(t, err)
 
 	loadType := &samples.TypeMetadata{
-		SampleType: "cache_load_latency", SampleUnit: "cycles", ReportValues: true,
+		SampleType: "uarch_memory_load_latency", SampleUnit: "cycles", ReportValues: true,
 		Period: 10000, PMUEvent: "mem-loads (ldlat=30)", PreciseIP: 3,
 	}
 	storeType := &samples.TypeMetadata{
-		SampleType: "cache_snoop_hitm", SampleUnit: "count", ReportValues: true,
+		SampleType: "uarch_memory_store_samples", SampleUnit: "count", ReportValues: true,
 		Period: 200000, PMUEvent: "mem-stores", PreciseIP: 3,
 	}
 	l1iType := &samples.TypeMetadata{
-		SampleType: "cache_l1i_misses", SampleUnit: "count", ReportValues: true,
+		SampleType: "uarch_icache_misses", SampleUnit: "count", ReportValues: true,
 		PMUEvent: "FRONTEND_RETIRED.L1I_MISS", PreciseIP: 2,
 	}
 	dtlbType := &samples.TypeMetadata{
-		SampleType: "cache_dtlb_misses", SampleUnit: "count", ReportValues: true,
+		SampleType: "uarch_dtlb_misses", SampleUnit: "count", ReportValues: true,
 		PMUEvent: "MEM_INST_RETIRED.STLB_MISS_LOADS", PreciseIP: 3,
 	}
 
 	resAttrs := attribute.NewSet(samples.CacheResourceAttrs(samples.CacheResourceInfo{
-		PMUModel: "icelake", MaxPrecise: 3,
-		RetiringPct: 28.0, BEBoundPct: 46.0, FEBoundPct: 18.0, BadSpecPct: 8.0, HasTopdown: true,
-		AnonHugePagesPc: 4.0, HasTHP: true,
+		Backend:           "intel_pebs",
+		PMUModel:          "icelake",
+		TMAMaxLevel:       2,
+		RetiringPct:       28.0,
+		FEBoundPct:        18.0,
+		BadSpecPct:        8.0,
+		BEBoundPct:        46.0,
+		HasTopdown:        true,
+		MemBoundPct:       37.5,
+		CoreBoundPct:      8.5,
+		FetchLatencyPct:   13.0,
+		FetchBandwidthPct: 5.0,
+		HasTopdownL2:      true,
+		AnonHugePagesPct:  4.0,
+		HasTHP:            true,
 	})...)
 
 	mk := func(meta samples.CacheAttrMeta, val int64) samples.SampleToEvents {
@@ -56,10 +68,10 @@ func buildContract1TestProfiles(t *testing.T) pprofile.Profiles {
 		samples.ResourceKey{PID: 42, APMServiceName: "reliability-go"}: {
 			ResourceAttrs: resAttrs,
 			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
-				loadType:  mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeDRAM, samples.CacheSnoopCodeHITM, samples.CacheOpCodeLoad, 198, 0x0123456789abcdef, 3), 198),
-				storeType: mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeL3, samples.CacheSnoopCodeNone, samples.CacheOpCodeStore, 45, 0x0123456789abcdef, 7), 1),
-				l1iType:   mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeUnknown, samples.CacheSnoopCodeNone, samples.CacheOpCodeLoad, 0, 0, 2), 1),
-				dtlbType:  mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeUnknown, samples.CacheSnoopCodeNone, samples.CacheOpCodeLoad, 0, 0, 5), 1),
+				loadType:  mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeLocalDRAM, samples.CacheCoherenceCodePeerModified, samples.CacheOpCodeLoad, 198, 0x0123456789abcdef, 3), 198),
+				storeType: mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeRemoteCache, samples.CacheCoherenceCodeNone, samples.CacheOpCodeStore, 45, 0x0123456789abcdef, 7), 1),
+				l1iType:   mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeUnknown, samples.CacheCoherenceCodeNone, samples.CacheOpCodeLoad, 0, 0, 2), 1),
+				dtlbType:  mk(samples.NewCacheAttrMeta(samples.CacheLevelCodeUnknown, samples.CacheCoherenceCodeNone, samples.CacheOpCodeLoad, 0, 0, 5), 1),
 			},
 		},
 	}
@@ -74,15 +86,39 @@ func TestGenerateCacheProfilesResourceAttrs(t *testing.T) {
 	profiles := buildContract1TestProfiles(t)
 	rAttrs := profiles.ResourceProfiles().At(0).Resource().Attributes()
 
-	pmuModel, ok := rAttrs.Get("cache.pmu.model")
+	backend, ok := rAttrs.Get("uarch.backend")
+	require.True(t, ok)
+	assert.Equal(t, "intel_pebs", backend.Str())
+
+	pmuModel, ok := rAttrs.Get("uarch.pmu_model")
 	require.True(t, ok)
 	assert.Equal(t, "icelake", pmuModel.Str())
 
-	beBound, ok := rAttrs.Get("cache.topdown.be_bound_pct")
+	maxLevel, ok := rAttrs.Get("uarch.tma.max_level")
+	require.True(t, ok)
+	assert.Equal(t, int64(2), maxLevel.Int())
+
+	beBound, ok := rAttrs.Get("uarch.tma.backend_bound_pct")
 	require.True(t, ok)
 	assert.InDelta(t, 46.0, beBound.Double(), 0.001)
 
-	thp, ok := rAttrs.Get("cache.thp.anon_hugepages_pct")
+	memBound, ok := rAttrs.Get("uarch.tma.memory_bound_pct")
+	require.True(t, ok)
+	assert.InDelta(t, 37.5, memBound.Double(), 0.001)
+
+	coreBound, ok := rAttrs.Get("uarch.tma.core_bound_pct")
+	require.True(t, ok)
+	assert.InDelta(t, 8.5, coreBound.Double(), 0.001)
+
+	fetchLat, ok := rAttrs.Get("uarch.tma.fetch_latency_pct")
+	require.True(t, ok)
+	assert.InDelta(t, 13.0, fetchLat.Double(), 0.001)
+
+	fetchBw, ok := rAttrs.Get("uarch.tma.fetch_bandwidth_pct")
+	require.True(t, ok)
+	assert.InDelta(t, 5.0, fetchBw.Double(), 0.001)
+
+	thp, ok := rAttrs.Get("memory.thp.anon_hugepages_pct")
 	require.True(t, ok)
 	assert.InDelta(t, 4.0, thp.Double(), 0.001)
 }
@@ -95,16 +131,25 @@ func TestGenerateCacheProfilesTypesAndPeriods(t *testing.T) {
 	require.Equal(t, 4, profs.Len())
 
 	seen := map[string]int64{}
+	units := map[string]string{}
 	for i := range profs.Len() {
 		pr := profs.At(i)
-		seen[strTable.At(int(pr.SampleType().TypeStrindex()))] = pr.Period()
+		name := strTable.At(int(pr.SampleType().TypeStrindex()))
+		seen[name] = pr.Period()
+		units[name] = strTable.At(int(pr.SampleType().UnitStrindex()))
 	}
 	assert.Equal(t, map[string]int64{
-		"cache_load_latency": 10000,
-		"cache_snoop_hitm":   200000,
-		"cache_l1i_misses":   0,
-		"cache_dtlb_misses":  0,
+		"uarch_memory_load_latency":  10000,
+		"uarch_memory_store_samples": 200000,
+		"uarch_icache_misses":        0,
+		"uarch_dtlb_misses":          0,
 	}, seen)
+	assert.Equal(t, map[string]string{
+		"uarch_memory_load_latency":  "cycles",
+		"uarch_memory_store_samples": "count",
+		"uarch_icache_misses":        "count",
+		"uarch_dtlb_misses":          "count",
+	}, units)
 }
 
 func TestGenerateCacheProfilesSampleAttrs(t *testing.T) {
@@ -117,7 +162,7 @@ func TestGenerateCacheProfilesSampleAttrs(t *testing.T) {
 	var got map[string]string
 	for i := range profs.Len() {
 		pr := profs.At(i)
-		if strTable.At(int(pr.SampleType().TypeStrindex())) != "cache_load_latency" {
+		if strTable.At(int(pr.SampleType().TypeStrindex())) != "uarch_memory_load_latency" {
 			continue
 		}
 		smp := pr.Samples().At(0)
@@ -128,21 +173,22 @@ func TestGenerateCacheProfilesSampleAttrs(t *testing.T) {
 			got[strTable.At(int(kv.KeyStrindex()))] = kv.Value().AsString()
 		}
 	}
-	assert.Equal(t, "DRAM", got["cache.level"])
-	assert.Equal(t, "HITM", got["cache.snoop"])
-	assert.Equal(t, "LOAD", got["cache.op"])
-	assert.Equal(t, "0123456789abcdef", got["cache.line_hash"])
-	assert.Equal(t, "198", got["cache.latency_cycles"])
+	assert.Equal(t, "local_dram", got["mem.level"])
+	assert.Equal(t, "peer_modified", got["mem.coherence"])
+	assert.Equal(t, "load", got["mem.op"])
+	assert.Equal(t, "0123456789abcdef", got["mem.line_hash"])
+	assert.Equal(t, "198", got["mem.latency_cycles"])
+	assert.Equal(t, "3", got["cpu.id"])
 }
 
-func TestGenerateCacheProfilesDynamicPeriodAndPreciseIP(t *testing.T) {
+func TestGenerateCacheProfilesDynamicPeriodAndAttributionPrecision(t *testing.T) {
 	p, err := New(20, &samples.CacheSampleAttrProducer{})
 	require.NoError(t, err)
 
 	dynamicPeriod := int64(40_000)
 	dynamicPrecise := int64(2)
 	loadType := &samples.TypeMetadata{
-		SampleType:    "cache_load_latency",
+		SampleType:    "uarch_memory_load_latency",
 		SampleUnit:    "cycles",
 		ReportValues:  true,
 		Period:        10_000,
@@ -155,7 +201,7 @@ func TestGenerateCacheProfilesDynamicPeriodAndPreciseIP(t *testing.T) {
 		samples.ResourceKey{PID: 42}: {
 			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
 				loadType: {
-					samples.SampleKey{ExtraMeta: samples.NewCacheAttrMeta(samples.CacheLevelCodeDRAM, samples.CacheSnoopCodeUnset, samples.CacheOpCodeLoad, 180, 0, 0), TID: 101}: {
+					samples.SampleKey{ExtraMeta: samples.NewCacheAttrMeta(samples.CacheLevelCodeLocalDRAM, samples.CacheCoherenceCodeUnset, samples.CacheOpCodeLoad, 180, 0, 0), TID: 101}: {
 						Timestamps: []uint64{1_000_000},
 						Values:     []int64{180},
 					},
@@ -174,12 +220,26 @@ func TestGenerateCacheProfilesDynamicPeriodAndPreciseIP(t *testing.T) {
 	pr := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0)
 	assert.Equal(t, int64(40_000), pr.Period())
 
-	var gotPrecise string
+	profAttrs := map[string]string{}
 	for i := range pr.AttributeIndices().Len() {
 		kv := attrTable.At(int(pr.AttributeIndices().At(i)))
-		if strTable.At(int(kv.KeyStrindex())) == "cache.precise_ip" {
-			gotPrecise = kv.Value().AsString()
+		profAttrs[strTable.At(int(kv.KeyStrindex()))] = kv.Value().AsString()
+	}
+	assert.Equal(t, "mem-loads (ldlat=30)", profAttrs["uarch.pmu_event"])
+	assert.Equal(t, "precise", profAttrs["uarch.attribution_precision"])
+
+	// When precise_ip degrades below 2, uarch.attribution_precision becomes "skid".
+	dynamicPrecise = 0
+	profiles2, err := p.Generate(tree, "agent", "0.1", now.Add(-time.Minute), now)
+	require.NoError(t, err)
+	dic2 := profiles2.Dictionary()
+	pr2 := profiles2.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0)
+	var gotPrecision string
+	for i := range pr2.AttributeIndices().Len() {
+		kv := dic2.AttributeTable().At(int(pr2.AttributeIndices().At(i)))
+		if dic2.StringTable().At(int(kv.KeyStrindex())) == "uarch.attribution_precision" {
+			gotPrecision = kv.Value().AsString()
 		}
 	}
-	assert.Equal(t, "2", gotPrecise)
+	assert.Equal(t, "skid", gotPrecision)
 }
