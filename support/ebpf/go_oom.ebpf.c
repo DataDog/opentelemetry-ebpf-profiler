@@ -80,24 +80,27 @@ static long read_mbucket(u64 index, void *raw_ctx)
   }
   ctx->gobp = mbp->header.allnext;
 
-  u64 stack_size = mbp->header.nstk * sizeof(u64);
-  if (stack_size > (MAX_GO_OOM_STACK_DEPTH * sizeof(u64))) {
-    DEBUG_PRINT(
-      "skipping bucket %lu: nstk=%lu > MAX=%d\n ", index, mbp->header.nstk, MAX_GO_OOM_STACK_DEPTH);
-    return 0;
-  }
-  if ((err = bpf_probe_read_user(
-         &mbp->stk, (u32)stack_size, (void *)(gobp + sizeof(GoBucketHeader))))) {
+  u64 orig_nstk    = mbp->header.nstk;
+  u64 clamped_nstk = MIN(orig_nstk, (u64)MAX_GO_OOM_STACK_DEPTH);
+  mbp->header.nstk = clamped_nstk;
+
+  u32 stack_size = (u32)(clamped_nstk * sizeof(u64));
+  if (
+    stack_size > 0 &&
+    (err = bpf_probe_read_user(&mbp->stk, stack_size, (void *)(gobp + sizeof(GoBucketHeader))))) {
     DEBUG_PRINT(
       "failed to read bucket stack at %lx err: %ld\n", gobp + sizeof(GoBucketHeader), err);
     return 1;
   }
-  if ((err = bpf_probe_read_user(
-         &mbp->mem, sizeof(GoMemRecord), (void *)(gobp + sizeof(GoBucketHeader) + stack_size)))) {
+
+  if (orig_nstk > MAX_GO_OOM_STACK_DEPTH) {
     DEBUG_PRINT(
-      "failed to read bucket memRecord at %lx err: %ld\n",
-      gobp + sizeof(GoBucketHeader) + stack_size,
-      err);
+      "clamped bucket %lu: nstk=%lu > MAX=%d\n", index, orig_nstk, MAX_GO_OOM_STACK_DEPTH);
+  }
+
+  u64 mem_addr = gobp + sizeof(GoBucketHeader) + orig_nstk * sizeof(u64);
+  if ((err = bpf_probe_read_user(&mbp->mem, sizeof(GoMemRecord), (void *)mem_addr))) {
+    DEBUG_PRINT("failed to read bucket memRecord at %lx err: %ld\n", mem_addr, err);
     return 1;
   }
 
