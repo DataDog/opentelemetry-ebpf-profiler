@@ -76,8 +76,8 @@ func (g *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tra
 		return fmt.Errorf("kprobe already loaded")
 	}
 	originID, err := reg.Register(&samples.TypeMetadata{
-		SampleType: "events",
-		SampleUnit: "count",
+		SampleTypes:  []samples.SampleType{{Type: "events", Unit: "count"}},
+		AppendValues: samples.AppendFirstContextValue,
 	})
 	if err != nil {
 		return fmt.Errorf("registering probe origin: %w", err)

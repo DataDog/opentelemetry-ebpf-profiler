@@ -21,19 +21,26 @@ import (
 
 var (
 	profileTypeSampling = &samples.TypeMetadata{
-		PeriodType: "cpu",
-		PeriodUnit: "nanoseconds",
-		SampleType: "samples",
-		SampleUnit: "count",
+		SampleTypes: []samples.SampleType{{
+			Type: "samples",
+			Unit: "count",
+			Period: &samples.Period{
+				Type:                    "cpu",
+				Unit:                    "nanoseconds",
+				Value:                   1e9 / 100,
+				UseReporterSamplingRate: true,
+			},
+		}},
+		AppendValues: samples.AppendFirstContextValue,
 	}
 	profileTypeOffCPU = &samples.TypeMetadata{
-		SampleType:   "off_cpu",
-		SampleUnit:   "nanoseconds",
+		SampleTypes:  []samples.SampleType{{Type: "off_cpu", Unit: "nanoseconds"}},
 		ReportValues: true,
+		AppendValues: samples.AppendFirstContextValue,
 	}
 	profileTypeProbe = &samples.TypeMetadata{
-		SampleType: "events",
-		SampleUnit: "count",
+		SampleTypes:  []samples.SampleType{{Type: "events", Unit: "count"}},
+		AppendValues: samples.AppendFirstContextValue,
 	}
 )
 
@@ -128,7 +135,7 @@ func TestBaseReporterGenerate(t *testing.T) {
 		TID:            2001,
 		CPU:            1,
 		ProfileType:    profileTypeOffCPU,
-		Value:          5000000, // 5ms
+		ContextValues:  []uint64{5000000}, // 5ms
 	}
 
 	err := reporter.ReportTraceEvent(trace1, meta1)
@@ -408,4 +415,130 @@ func TestCustomLabelsArePartOfSampleIdentity(t *testing.T) {
 		"tenant-a": 2,
 		"tenant-b": 1,
 	}, timestampsByLabel)
+}
+
+func TestReporterConstructorsHonorSamplesPerSecond(t *testing.T) {
+	externalCountMeta := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{{
+			Type: "L1-dcache-load-misses",
+			Unit: "count",
+			Period: &samples.Period{
+				Type:  "L1-dcache-load-misses",
+				Unit:  "count",
+				Value: 10000,
+			},
+		}},
+		ReportValues: true,
+		AppendValues: samples.AppendFirstContextValue,
+	}
+	externalCPUMeta := &samples.TypeMetadata{
+		SampleTypes: []samples.SampleType{{
+			Type: "task-clock",
+			Unit: "nanoseconds",
+			Period: &samples.Period{
+				Type:  "cpu",
+				Unit:  "nanoseconds",
+				Value: 3_000_000,
+			},
+		}},
+		ReportValues: true,
+		AppendValues: samples.AppendFirstContextValue,
+	}
+
+	makeBase := func(t *testing.T, kind string, samplesPerSecond int) *baseReporter {
+		t.Helper()
+		cfg := &Config{
+			Name:             "test-agent",
+			Version:          "v1.0.0",
+			SamplesPerSecond: samplesPerSecond,
+		}
+		switch kind {
+		case "collector":
+			r, err := NewCollector(cfg, nil)
+			require.NoError(t, err)
+			return r.baseReporter
+		case "otlp":
+			r, err := NewOTLP(cfg)
+			require.NoError(t, err)
+			return r.baseReporter
+		default:
+			t.Fatalf("unknown constructor: %s", kind)
+			return nil
+		}
+	}
+
+	for _, kind := range []string{"collector", "otlp"} {
+		t.Run(kind+"/overrides_cpu_period_preserves_external", func(t *testing.T) {
+			rep := makeBase(t, kind, 25)
+			trace := singleNativeFrameTrace()
+			now := time.Now()
+			require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+				Timestamp:      libpf.UnixTime64(now.UnixNano()),
+				Comm:           libpf.NewCommFromString("app"),
+				ExecutablePath: libpf.Intern("/usr/bin/app"),
+				PID:            100,
+				TID:            101,
+				ProfileType:    profileTypeSampling,
+			}))
+			require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+				Timestamp:      libpf.UnixTime64(now.Add(time.Millisecond).UnixNano()),
+				Comm:           libpf.NewCommFromString("app"),
+				ExecutablePath: libpf.Intern("/usr/bin/app"),
+				PID:            100,
+				TID:            101,
+				ProfileType:    externalCountMeta,
+				ContextValues:  []uint64{10000},
+			}))
+			require.NoError(t, rep.ReportTraceEvent(trace, &samples.TraceEventMeta{
+				Timestamp:      libpf.UnixTime64(now.Add(2 * time.Millisecond).UnixNano()),
+				Comm:           libpf.NewCommFromString("app"),
+				ExecutablePath: libpf.Intern("/usr/bin/app"),
+				PID:            100,
+				TID:            101,
+				ProfileType:    externalCPUMeta,
+				ContextValues:  []uint64{3_000_000},
+			}))
+
+			treePtr := rep.traceEvents.RLock()
+			tree := *treePtr
+			rep.traceEvents.RUnlock(&treePtr)
+
+			profiles, err := rep.pdata.Generate(tree, rep.name, rep.version, now, now.Add(time.Second))
+			require.NoError(t, err)
+
+			strTable := profiles.Dictionary().StringTable()
+			sp := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles()
+			require.Equal(t, 3, sp.Len())
+
+			gotPeriods := make(map[string]int64, 3)
+			for i := 0; i < sp.Len(); i++ {
+				p := sp.At(i)
+				gotPeriods[strTable.At(int(p.SampleType().TypeStrindex()))] = p.Period()
+			}
+			assert.Equal(t, int64(40_000_000), gotPeriods["samples"])
+			assert.Equal(t, int64(10000), gotPeriods["L1-dcache-load-misses"])
+			assert.Equal(t, int64(3_000_000), gotPeriods["task-clock"])
+		})
+
+		t.Run(kind+"/zero_rate_falls_back_to_origin_period", func(t *testing.T) {
+			rep := makeBase(t, kind, 0)
+			now := time.Now()
+			require.NoError(t, rep.ReportTraceEvent(singleNativeFrameTrace(), &samples.TraceEventMeta{
+				Timestamp:      libpf.UnixTime64(now.UnixNano()),
+				Comm:           libpf.NewCommFromString("app"),
+				ExecutablePath: libpf.Intern("/usr/bin/app"),
+				PID:            100,
+				TID:            101,
+				ProfileType:    profileTypeSampling,
+			}))
+
+			treePtr := rep.traceEvents.RLock()
+			tree := *treePtr
+			rep.traceEvents.RUnlock(&treePtr)
+
+			profiles, err := rep.pdata.Generate(tree, rep.name, rep.version, now, now.Add(time.Second))
+			require.NoError(t, err)
+			assert.Equal(t, int64(10_000_000), profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).Profiles().At(0).Period())
+		})
+	}
 }

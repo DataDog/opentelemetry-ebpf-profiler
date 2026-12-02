@@ -387,6 +387,8 @@ func hashFrameCacheKey(fk frameCacheKey) uint32 {
 // accordingly.
 func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata) *libpf.Trace {
 	procMeta, resourceAttrs := pm.metaForPID(bpfTrace.PID)
+	var ctxValues [1]uint64
+	ctxValues[0] = uint64(bpfTrace.Value)
 	meta := &samples.TraceEventMeta{
 		Timestamp:      libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
 		Comm:           bpfTrace.Comm,
@@ -397,7 +399,7 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 		ExecutablePath: procMeta.Executable,
 		ContainerID:    procMeta.ContainerID,
 		ProfileType:    profileType,
-		Value:          bpfTrace.Value,
+		ContextValues:  ctxValues[:],
 		EnvVars:        procMeta.EnvVariables,
 		ResourceAttrs:  resourceAttrs,
 		TraceID:        bpfTrace.APMTraceID,
