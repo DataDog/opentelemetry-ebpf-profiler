@@ -9,9 +9,11 @@ import (
 	"fmt"
 
 	cebpf "github.com/cilium/ebpf"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/process"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -389,7 +391,7 @@ type TraceHandlerHooks interface {
 	//
 	// Return true to continue with normal symbolization and reporting, or
 	// false to consume the trace (it will not be symbolized or reported).
-	PreHandleTrace(trace *libpf.EbpfTrace) bool
+	PreHandleTrace(trace *libpf.EbpfTrace, procMeta process.Meta, resourceAttrs attribute.Set) bool
 
 	// PostHandleTrace is called after symbolization and reporting for traces
 	// with a matching origin. Handlers that need the trace hash should call

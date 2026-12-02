@@ -10,8 +10,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/xxh3"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/support"
 )
@@ -132,7 +134,7 @@ func TestBucketToSample(t *testing.T) {
 
 func TestPreHandleTraceEmptyContextValues(t *testing.T) {
 	op := New()
-	keep := op.PreHandleTrace(&libpf.EbpfTrace{PID: 123})
+	keep := op.PreHandleTrace(&libpf.EbpfTrace{PID: 123}, process.Meta{}, attribute.Set{})
 	assert.False(t, keep)
 	assert.Empty(t, op.ProduceSnapshots())
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/cilium/ebpf/features"
 	"github.com/cilium/ebpf/link"
 	"github.com/elastic/go-perf"
+	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/sync/errgroup"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/linux"
@@ -1628,7 +1629,12 @@ func (t *Tracer) HandleTrace(bpfTrace *libpf.EbpfTrace) {
 	// Handlers registered with the trace origin may consume traces before
 	// symbolization.
 	entry := t.origins.lookup(bpfTrace.Origin)
-	if entry == nil || !entry.Hooks.PreHandleTrace(bpfTrace) {
+	if entry == nil {
+		t.tracePool.Put(bpfTrace)
+		return
+	}
+	procMeta, resourceAttrs := t.processManager.MetaForPID(bpfTrace.PID)
+	if !entry.Hooks.PreHandleTrace(bpfTrace, procMeta, resourceAttrs) {
 		t.tracePool.Put(bpfTrace)
 		return
 	}
@@ -1671,8 +1677,10 @@ type OriginEntry struct {
 // subset of the hooks. It is also used for origins registered without hooks.
 type StubTraceHandlerHooks struct{}
 
-func (StubTraceHandlerHooks) PreHandleTrace(*libpf.EbpfTrace) bool { return true }
-func (StubTraceHandlerHooks) PostHandleTrace(*libpf.Trace)         {}
+func (StubTraceHandlerHooks) PreHandleTrace(*libpf.EbpfTrace, process.Meta, attribute.Set) bool {
+	return true
+}
+func (StubTraceHandlerHooks) PostHandleTrace(*libpf.Trace) {}
 
 // Register hands out a fresh origin ID and stores the entry for it, keyed by
 // that ID.

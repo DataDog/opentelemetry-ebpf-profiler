@@ -15,6 +15,7 @@ import (
 	cebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/zeebo/xxh3"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -98,7 +99,7 @@ func (op *Probe) Origin() uint16 {
 	return op.originOOM
 }
 
-func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
+func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace, procMeta process.Meta, resourceAttrs attribute.Set) bool {
 	defer func() {
 		// clear out the first bucket header entry, so eBPF side knows we are done with the data
 		if _, err := op.bucketMmap.WriteAt(make([]byte, unsafe.Sizeof(support.GoBucketHeader{})), 0); err != nil {
@@ -143,6 +144,13 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 		}
 
 		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate, bias))
+	}
+	for i := range entries {
+		entry := entries[i]
+		entry.ResourceKey.ContainerID = procMeta.ContainerID
+		entry.ResourceKey.ExecutablePath = procMeta.Executable
+		entry.ResourceAttrs = resourceAttrs
+		entry.EnvVars = procMeta.EnvVariables
 	}
 
 	op.mtx.Lock()

@@ -8,8 +8,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 )
 
@@ -90,5 +92,7 @@ func TestOriginRegistryRegisterDefaultsHooks(t *testing.T) {
 
 type traceHandlerHooksStub struct{}
 
-func (*traceHandlerHooksStub) PreHandleTrace(*libpf.EbpfTrace) bool { return true }
-func (*traceHandlerHooksStub) PostHandleTrace(*libpf.Trace)         {}
+func (*traceHandlerHooksStub) PreHandleTrace(*libpf.EbpfTrace, process.Meta, attribute.Set) bool {
+	return true
+}
+func (*traceHandlerHooksStub) PostHandleTrace(*libpf.Trace) {}
