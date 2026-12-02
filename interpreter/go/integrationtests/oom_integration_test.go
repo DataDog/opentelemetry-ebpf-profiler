@@ -151,7 +151,9 @@ TraceLoop:
 						assert.Equal(t, pid, int(sample.ResourceKey.PID), "sample %d", sidx)
 						assert.False(t, sample.TraceHash.IsZero(), "sample %d", sidx)
 						assert.NotEmpty(t, sample.Frames, "sample %d", sidx)
-						assert.Len(t, sample.ContextValues, 3, "sample %d", sidx)
+						if assert.Len(t, sample.ContextValues, 4, "sample %d", sidx) {
+							assert.Positive(t, sample.ContextValues[3], "sample %d", sidx)
+						}
 					}
 				}
 			}

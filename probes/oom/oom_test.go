@@ -106,7 +106,7 @@ func TestBucketToSample(t *testing.T) {
 			sample := bucketToSample(pid, bucket)
 
 			assert.Equal(t, int64(pid), sample.ResourceKey.PID)
-			assert.Equal(t, []uint64{17, 6, 4096}, sample.ContextValues)
+			assert.Equal(t, []uint64{17, 6, 4096, 1}, sample.ContextValues)
 			require.Len(t, sample.Frames, tc.wantFrames)
 			assert.Equal(t, tc.wantFrames, cap(sample.Frames))
 
