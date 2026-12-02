@@ -66,7 +66,8 @@ func (d *goData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID,
 	procOffsets := d.offsets
 	if procOffsets.Mbuckets_addr != 0 {
 		procOffsets.Mbuckets_addr = uint64(libpf.Address(procOffsets.Mbuckets_addr) + bias)
-		log.Infof("attach go PID %d with mbuckets 0x%x", pid, procOffsets.Mbuckets_addr)
+		procOffsets.Mem_profile_rate_addr = uint64(libpf.Address(procOffsets.Mem_profile_rate_addr) + bias)
+		log.Infof("attach go PID %d with mbuckets 0x%x memprofilerate 0x%x", pid, procOffsets.Mbuckets_addr, procOffsets.Mem_profile_rate_addr)
 	}
 	if err := ebpf.UpdateProcData(libpf.Go, pid, unsafe.Pointer(&procOffsets)); err != nil {
 		return nil, err
@@ -151,6 +152,7 @@ func loader(cfg Config, info *interpreter.LoaderInfo) (interpreter.Data, error) 
 		mbucketsAddr := extractMbucketsAddress(file, pclntab)
 		if mbucketsAddr != 0 {
 			log.Infof("file %s mbuckets at 0x%x", info.FileName(), mbucketsAddr)
+			d.offsets.Mem_profile_rate_addr = extractMemProfileRateAddress(file, pclntab)
 		}
 		d.offsets.Mbuckets_addr = mbucketsAddr
 	}

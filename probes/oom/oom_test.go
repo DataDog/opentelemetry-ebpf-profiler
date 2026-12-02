@@ -9,10 +9,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zeebo/xxh3"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/support"
 )
+
+func bucketToSample(pid libpf.PID, bucket goBucket) samples.SnapshotSample {
+	var traceBuf [24]byte
+	return parseBucket(pid, bucket, xxh3.New128(), &traceBuf, libpf.FileID{}.Bytes(), 1)
+}
 
 func TestBucketToSample(t *testing.T) {
 	const pid = libpf.PID(4242)

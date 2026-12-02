@@ -23,6 +23,7 @@ struct loop_ctx {
 
 typedef struct oom_profile_task {
   u64 mbuckets_addr;
+  u64 mem_profile_rate_addr;
   bool go126_bucket;
 } oom_profile_task;
 
@@ -65,7 +66,10 @@ int mark_victim_handler(u64 *ctx)
   DEBUG_PRINT("marking victim pid=%u mbuckets=%lx", pid, go_offsets->mbuckets_addr);
 
   oom_profile_task oomtask = {
-    .mbuckets_addr = go_offsets->mbuckets_addr, .go126_bucket = go_offsets->go126_mbuckets};
+    .mbuckets_addr = go_offsets->mbuckets_addr,
+    .mem_profile_rate_addr = go_offsets->mem_profile_rate_addr,
+    .go126_bucket = go_offsets->go126_mbuckets,
+  };
   if (bpf_map_update_elem(&profile_task, &pid, &oomtask, BPF_ANY)) {
     DEBUG_PRINT("error updating profile_task");
     return 0;
@@ -149,14 +153,29 @@ int signal_deliver_handler(u64 *ctx)
     DEBUG_PRINT("invalid mbuckets pointer pid=%u", pid);
     return 0;
   }
+  u64 mem_profile_rate_addr = oomtask->mem_profile_rate_addr;
+  if (!mem_profile_rate_addr) {
+    DEBUG_PRINT("invalid memprofilerate pointer pid=%u", pid);
+    return 0;
+  }
   DEBUG_PRINT("OOM killing pid=%u", pid);
   if (bpf_map_delete_elem(&profile_task, &pid)) {
     DEBUG_PRINT("error deleting profile_task pid=%u", pid);
     return 0;
   }
 
-  u64 gobp = 0;
+  s64 mem_profile_rate = 0;
   long err = 0;
+  if ((err = bpf_probe_read_user(&mem_profile_rate, sizeof(s64), (void *)mem_profile_rate_addr))) {
+    DEBUG_PRINT("error reading runtime.MemProfileRate pointer pid=%u err=%ld", pid, err);
+    return 0;
+  }
+  if (mem_profile_rate <= 0) {
+    DEBUG_PRINT("memory profiling disabled via runtime.MemProfileRate pid=%u", pid);
+    return 0;
+  }
+
+  u64 gobp = 0;
   if ((err = bpf_probe_read_user(&gobp, sizeof(void *), (void *)mbuckets_addr))) {
     DEBUG_PRINT("error read mbuckets pointer pid=%u err=%ld", pid, err);
     return 0;
@@ -184,13 +203,14 @@ int signal_deliver_handler(u64 *ctx)
   DEBUG_PRINT("read %ld buckets", buckets_read);
 
   Trace *trace = &record->trace;
-  u64 *values  = push_context_values(trace, 2);
+  u64 *values  = push_context_values(trace, 3);
   if (!values) {
     DEBUG_PRINT("error pushing context values pid=%u", pid);
     return 0;
   }
   values[0] = (u64)buckets_read;
   values[1] = oomtask->go126_bucket ? 1 : 0;
+  values[2] = (u64)mem_profile_rate;
   send_trace(ctx, trace);
   return 0;
 }

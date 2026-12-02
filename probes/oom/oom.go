@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"unsafe"
 
 	cebpf "github.com/cilium/ebpf"
@@ -40,9 +41,38 @@ var oomProfileType = &samples.TypeMetadata{
 		allocs := int64(meta.ContextValues[0])
 		frees := int64(meta.ContextValues[1])
 		size := int64(meta.ContextValues[2])
-		inUse := allocs - frees
-		return append(dst, allocs*size, inUse*size, allocs, inUse)
+		memProfileRate := int64(meta.ContextValues[3])
+
+		allocCount, allocSize := scaleHeapSample(allocs, size, memProfileRate)
+		inuseCount, inuseSize := scaleHeapSample(allocs-frees, size, memProfileRate)
+		return append(dst, allocSize, inuseSize, allocCount, inuseCount)
 	},
+}
+
+// scaleHeapSample adjusts the data from a heap Sample to
+// account for its probability of appearing in the collected
+// data. heap profiles are a sampling of the memory allocations
+// requests in a program. We estimate the unsampled value by dividing
+// each collected sample by its probability of appearing in the
+// profile. heap profiles rely on a poisson process to determine
+// which samples to collect, based on the desired average collection
+// rate R. The probability of a sample of size S to appear in that
+// profile is 1-exp(-S/R).
+// copied from https://github.com/golang/go/blob/9450dc4b5513dbdd6454bb83c902a6612dcd5733/src/runtime/pprof/protomem.go#L72
+func scaleHeapSample(count, avgSize, rate int64) (int64, int64) {
+	if count == 0 || avgSize == 0 {
+		return 0, 0
+	}
+
+	if rate <= 1 {
+		// if rate==1 all samples were collected so no adjustment is needed.
+		// if rate<1 treat as unknown and skip scaling.
+		return count, count * avgSize
+	}
+
+	scale := 1 / (1 - math.Exp(-float64(avgSize)/float64(rate)))
+
+	return int64(float64(count) * scale), int64(float64(count*avgSize) * scale)
 }
 
 // Probe implements tracer.Probe for OOM profiling.
@@ -67,11 +97,13 @@ func (op *Probe) Origin() uint16 {
 }
 
 func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
-	if len(trace.ContextValues) < 2 {
+	if len(trace.ContextValues) < 3 {
 		log.Warnf("ignoring invalid sized OOM eBPF trace for PID %d", trace.PID)
 		return false
 	}
 	numBuckets := trace.ContextValues[0]
+	isGo126 := trace.ContextValues[1] == 1
+	memProfileRate := trace.ContextValues[2]
 
 	var traceBuf [24]byte
 	h := xxh3.New128()
@@ -82,7 +114,6 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 	var bucket goBucket
 	bucketSize := uint64(unsafe.Sizeof(support.Go126Bucket{}))
 	buf := make([]byte, bucketSize)
-	isGo126 := trace.ContextValues[1] == 1
 	if isGo126 {
 		bucket = (*support.Go126Bucket)(unsafe.Pointer(&buf[0]))
 	} else {
@@ -101,7 +132,7 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 			return false
 		}
 
-		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes))
+		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate))
 	}
 
 	log.Infof("queued OOM profile for PID %d with %d entries", trace.PID, len(entries))
@@ -110,11 +141,6 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 		Samples:     entries,
 	})
 	return false
-}
-
-func bucketToSample(pid libpf.PID, bucket goBucket) samples.SnapshotSample {
-	var traceBuf [24]byte
-	return parseBucket(pid, bucket, xxh3.New128(), &traceBuf, libpf.FileID{}.Bytes())
 }
 
 type goBucket interface {
@@ -131,6 +157,7 @@ func parseBucket(
 	h *xxh3.Hasher128,
 	traceBuf *[24]byte,
 	fileIDBytes []byte,
+	memProfileRate uint64,
 ) samples.SnapshotSample {
 	nstk := bucket.StackSize()
 	sample := samples.SnapshotSample{
@@ -138,7 +165,7 @@ func parseBucket(
 			PID: int64(pid),
 		},
 		Frames:        make(libpf.Frames, 0, nstk),
-		ContextValues: []uint64{bucket.AllocObjects(), bucket.FreeObjects(), bucket.ObjectSize()},
+		ContextValues: []uint64{bucket.AllocObjects(), bucket.FreeObjects(), bucket.ObjectSize(), memProfileRate},
 	}
 
 	h.Reset()

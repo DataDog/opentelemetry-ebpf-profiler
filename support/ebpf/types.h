@@ -901,6 +901,7 @@ typedef struct GoRuntimeOffsets {
   u32 sched_lr_off;
   u32 sched_bp_off;
   u64 mbuckets_addr;
+  u64 mem_profile_rate_addr;
   bool go126_mbuckets;
 } GoRuntimeOffsets;
 
