@@ -19,10 +19,12 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 )
 
-type mbucketsMatch struct {
+type pcTargetMatch struct {
 	pc     uint64
 	target uint64
 }
+
+type mbucketsMatch = pcTargetMatch
 
 // extractMbucketsAddress locates the virtual address of runtime.mbuckets
 // (the head of Go's memory-profile bucket list, read by the eBPF OOM handler).
@@ -93,7 +95,7 @@ func extractMbucketsFromPclntab(file *pfelf.File, pclntab *elfunwindinfo.Gopclnt
 			continue
 		}
 
-		var matches []mbucketsMatch
+		var matches []pcTargetMatch
 		switch file.Machine {
 		case elf.EM_AARCH64:
 			matches = findMbucketsMatchesARM64(code, uint64(sym.Address))
@@ -113,36 +115,64 @@ func extractMbucketsFromPclntab(file *pfelf.File, pclntab *elfunwindinfo.Gopclnt
 }
 
 func resolveMbucketsMatches(file *pfelf.File, pclntab *elfunwindinfo.Gopclntab, funcName string, matches []mbucketsMatch) uint64 {
+	return resolveMatches(
+		file,
+		pclntab,
+		"runtime.mbuckets",
+		funcName,
+		matches,
+		isWritableDataAddr,
+		[]string{"/atomic/types.go", "/mprof.go"},
+	)
+}
+
+func resolveMatches(
+	file *pfelf.File,
+	pclntab *elfunwindinfo.Gopclntab,
+	targetName string,
+	funcName string,
+	matches []pcTargetMatch,
+	validAddr func(*pfelf.File, uint64) bool,
+	sourceSuffixes []string,
+) uint64 {
 	if len(matches) == 0 {
 		return 0
 	}
 
-	if addr, ok := uniqueValidTarget(file, matches); ok {
+	if addr, ok := uniqueValidTargetWith(file, matches, validAddr); ok {
 		return addr
 	}
 
-	// Multiple distinct candidate targets: use pclntab line info to prefer
-	// instructions attributed to atomic.UnsafePointer.Load (atomic/types.go)
-	// or runtime/mprof.go.
-	var filtered []mbucketsMatch
+	if pclntab == nil {
+		return 0
+	}
+
+	var filtered []pcTargetMatch
 	for _, m := range matches {
 		sf, _, _ := pclntab.Symbolize(uintptr(m.pc))
-		if strings.HasSuffix(sf, "/atomic/types.go") || strings.HasSuffix(sf, "/mprof.go") {
-			filtered = append(filtered, m)
+		for _, suffix := range sourceSuffixes {
+			if strings.HasSuffix(sf, suffix) {
+				filtered = append(filtered, m)
+				break
+			}
 		}
 	}
-	if addr, ok := uniqueValidTarget(file, filtered); ok {
+	if addr, ok := uniqueValidTargetWith(file, filtered, validAddr); ok {
 		return addr
 	}
 
-	log.Debugf("ambiguous runtime.mbuckets matches in %s (%d candidates)", funcName, len(matches))
+	log.Debugf("ambiguous %s matches in %s (%d candidates)", targetName, funcName, len(matches))
 	return 0
 }
 
 func uniqueValidTarget(file *pfelf.File, matches []mbucketsMatch) (uint64, bool) {
+	return uniqueValidTargetWith(file, matches, isWritableDataAddr)
+}
+
+func uniqueValidTargetWith(file *pfelf.File, matches []pcTargetMatch, validAddr func(*pfelf.File, uint64) bool) (uint64, bool) {
 	var target uint64
 	for _, m := range matches {
-		if !isWritableDataAddr(file, m.target) {
+		if !validAddr(file, m.target) {
 			continue
 		}
 		if target == 0 {
@@ -154,8 +184,30 @@ func uniqueValidTarget(file *pfelf.File, matches []mbucketsMatch) (uint64, bool)
 	return target, target != 0
 }
 
+func isInRelro(file *pfelf.File, addr uint64) bool {
+	for _, p := range file.Progs {
+		if p.Type == elf.PT_GNU_RELRO {
+			if addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isInWritableLoad(file *pfelf.File, addr uint64) bool {
+	for _, p := range file.Progs {
+		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_W != 0 {
+			if addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isWritableDataAddr(file *pfelf.File, addr uint64) bool {
-	if addr == 0 {
+	if file == nil || addr == 0 {
 		return false
 	}
 	if err := file.LoadSections(); err == nil && len(file.Sections) > 0 {
@@ -169,26 +221,19 @@ func isWritableDataAddr(file *pfelf.File, addr uint64) bool {
 		return false
 	}
 
-	for _, p := range file.Progs {
-		if p.Type == elf.PT_GNU_RELRO {
-			if addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
-				return false
-			}
-		}
+	if isInRelro(file, addr) {
+		return false
 	}
-	for _, p := range file.Progs {
-		if p.Type == elf.PT_LOAD && p.Flags&elf.PF_W != 0 {
-			if addr >= p.Vaddr && addr < p.Vaddr+p.Memsz {
-				return true
-			}
-		}
-	}
-	return false
+	return isInWritableLoad(file, addr)
 }
 
 // findMbucketsMatchesARM64 scans arm64 instructions for ADRP -> optional ADD -> LDAR Xt, [Xn]
 // (64-bit acquire load from a PC-relative address). 32-bit LDAR Wt is ignored.
 func findMbucketsMatchesARM64(code []byte, basePC uint64) []mbucketsMatch {
+	return findARM64PCRelLoads(code, basePC, arm64asm.LDAR, false)
+}
+
+func findARM64PCRelLoads(code []byte, basePC uint64, targetOp arm64asm.Op, allowOffset bool) []pcTargetMatch {
 	type regState struct {
 		valid bool
 		addr  uint64
@@ -217,7 +262,7 @@ func findMbucketsMatchesARM64(code []byte, basePC uint64) []mbucketsMatch {
 	}
 
 	var regs [31]regState
-	var matches []mbucketsMatch
+	var matches []pcTargetMatch
 
 	for off := 0; off+4 <= len(code); off += 4 {
 		pc := basePC + uint64(off)
@@ -250,11 +295,11 @@ func findMbucketsMatchesARM64(code []byte, basePC uint64) []mbucketsMatch {
 			} else if r, ok := arm.Xreg2num(inst.Args[0]); ok {
 				regs[r].valid = false
 			}
-		case arm64asm.LDAR:
+		case targetOp:
 			_, okT := arm64Reg64(inst.Args[0])
-			base, okMem := arm64MemZeroOffset(inst.Args[1])
-			if okT && okMem && regs[base].valid {
-				matches = append(matches, mbucketsMatch{pc: pc, target: regs[base].addr})
+			base, memOff, okMem := arm64MemOffset(inst.Args[1])
+			if okT && okMem && (allowOffset || memOff == 0) && regs[base].valid {
+				matches = append(matches, pcTargetMatch{pc: pc, target: regs[base].addr + memOff})
 			}
 			if r, ok := arm.Xreg2num(inst.Args[0]); ok {
 				regs[r].valid = false
@@ -317,22 +362,32 @@ func arm64AddImm(arg arm64asm.Arg) (uint64, bool) {
 	return uint64(imm), true
 }
 
-func arm64MemZeroOffset(arg arm64asm.Arg) (int, bool) {
+func arm64MemOffset(arg arm64asm.Arg) (int, uint64, bool) {
 	mem, ok := arg.(arm64asm.MemImmediate)
 	if !ok || mem.Mode != arm64asm.AddrOffset {
-		return 0, false
+		return 0, 0, false
 	}
 	off, ok := arm.DecodeImmediate(mem)
-	if !ok || off != 0 {
-		return 0, false
+	if !ok || off < 0 {
+		return 0, 0, false
 	}
-	return arm64Reg64(mem.Base)
+	base, ok := arm64Reg64(mem.Base)
+	if !ok {
+		return 0, 0, false
+	}
+	return base, uint64(off), true
 }
 
 // findMbucketsMatchesAMD64 scans x86_64 instructions for 64-bit RIP-relative loads:
 // MOV R64, [RIP+disp]. 32-bit MOV (e.g. ECX) and LEA are ignored.
 func findMbucketsMatchesAMD64(code []byte, basePC uint64) []mbucketsMatch {
-	var matches []mbucketsMatch
+	return findAMD64RIPRelativeLoads(code, basePC)
+}
+
+// findAMD64RIPRelativeLoads scans x86_64 instructions for 64-bit RIP-relative loads:
+// MOV R64, [RIP+disp]. 32-bit MOV (e.g. ECX) and LEA are ignored.
+func findAMD64RIPRelativeLoads(code []byte, basePC uint64) []pcTargetMatch {
+	var matches []pcTargetMatch
 
 	for off := 0; off < len(code); {
 		if ok, skip := amd.DecodeSkippable(code[off:]); ok && skip > 0 {
@@ -354,7 +409,7 @@ func findMbucketsMatchesAMD64(code []byte, basePC uint64) []mbucketsMatch {
 				// x86asm returns 32-bit displacements zero-extended in [0, math.MaxUint32];
 				// sign-extend via int32 before adding to PC.
 				target := uint64(int64(pc) + int64(inst.Len) + int64(int32(mem.Disp)))
-				matches = append(matches, mbucketsMatch{pc: pc, target: target})
+				matches = append(matches, pcTargetMatch{pc: pc, target: target})
 			}
 		}
 
