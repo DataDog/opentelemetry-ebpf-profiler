@@ -334,8 +334,10 @@ func (op *Probe) Attach(_ process.Process, _ *process.RawMapping,
 
 // Detach implements processmanager.ProbeAttacher.
 func (op *Probe) Detach(pid libpf.PID) {
-	pid32 := uint32(pid)
-	_ = op.taskMap.Delete(unsafe.Pointer(&pid32))
+	if taskMap := op.taskMap; taskMap != nil {
+		pid32 := uint32(pid)
+		_ = taskMap.Delete(unsafe.Pointer(&pid32))
+	}
 }
 
 // Unload implements tracer.Probe.
