@@ -145,6 +145,13 @@ int signal_deliver_handler(u64 *ctx)
   }
   DEBUG_PRINT("SIGKILL pid=%u", pid);
 
+  u32 zero_index   = 0;
+  Go126Bucket *mbp = bpf_map_lookup_elem(&mbuckets_data, &zero_index);
+  if (mbp->header.allnext != 0) {
+    DEBUG_PRINT("another mbuckets read in progress");
+    return 0;
+  }
+
   oom_profile_task *oomtask = bpf_map_lookup_elem(&profile_task, &pid);
   if (!oomtask) {
     DEBUG_PRINT("no oom task pid=%u", pid);

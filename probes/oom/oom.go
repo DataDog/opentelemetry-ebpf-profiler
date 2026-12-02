@@ -99,6 +99,13 @@ func (op *Probe) Origin() uint16 {
 }
 
 func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
+	defer func() {
+		// clear out the first bucket header entry, so eBPF side knows we are done with the data
+		if _, err := op.bucketMmap.WriteAt(make([]byte, unsafe.Sizeof(support.GoBucketHeader{})), 0); err != nil {
+			log.Warnf("error clearing first OOM bucket header mmap: %s", err)
+		}
+	}()
+
 	if len(trace.ContextValues) < 4 {
 		log.Warnf("ignoring invalid sized OOM eBPF trace for PID %d", trace.PID)
 		return false
