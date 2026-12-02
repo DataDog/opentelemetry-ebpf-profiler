@@ -99,13 +99,14 @@ func (op *Probe) Origin() uint16 {
 }
 
 func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
-	if len(trace.ContextValues) < 3 {
+	if len(trace.ContextValues) < 4 {
 		log.Warnf("ignoring invalid sized OOM eBPF trace for PID %d", trace.PID)
 		return false
 	}
 	numBuckets := trace.ContextValues[0]
 	isGo126 := trace.ContextValues[1] == 1
 	memProfileRate := trace.ContextValues[2]
+	bias := trace.ContextValues[3]
 
 	var traceBuf [24]byte
 	h := xxh3.New128()
@@ -134,7 +135,7 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 			return false
 		}
 
-		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate))
+		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate, bias))
 	}
 
 	op.mtx.Lock()
@@ -162,6 +163,7 @@ func parseBucket(
 	traceBuf *[24]byte,
 	fileIDBytes []byte,
 	memProfileRate uint64,
+	bias uint64,
 ) samples.SnapshotSample {
 	nstk := bucket.StackSize()
 	sample := samples.SnapshotSample{
@@ -176,7 +178,7 @@ func parseBucket(
 	for x := range nstk {
 		sample.Frames.Append(&libpf.Frame{
 			Type:            libpf.GoFrame,
-			AddressOrLineno: libpf.AddressOrLineno(bucket.Stack(x)),
+			AddressOrLineno: libpf.AddressOrLineno(bucket.Stack(x) - bias),
 		})
 		_, _ = h.Write(fileIDBytes)
 		n := putUint64(traceBuf[:], bucket.Stack(x))

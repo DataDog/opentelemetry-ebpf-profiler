@@ -18,7 +18,7 @@ import (
 
 func bucketToSample(pid libpf.PID, bucket goBucket) samples.SnapshotSample {
 	var traceBuf [24]byte
-	return parseBucket(pid, bucket, xxh3.New128(), &traceBuf, libpf.FileID{}.Bytes(), 1)
+	return parseBucket(pid, bucket, xxh3.New128(), &traceBuf, libpf.FileID{}.Bytes(), 1, 0)
 }
 
 func TestBucketToSample(t *testing.T) {

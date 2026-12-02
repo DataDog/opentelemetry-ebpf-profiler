@@ -209,6 +209,7 @@ type GoRuntimeOffsets struct {
 	Sched_bp_off           uint32
 	Mbuckets_addr          uint64
 	Mem_profile_rate_addr  uint64
+	Bias                   uint64
 	Go126_mbuckets         bool
 	Pad_cgo_0              [7]byte
 }

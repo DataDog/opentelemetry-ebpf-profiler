@@ -69,6 +69,7 @@ func (d *goData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID,
 		procOffsets.Mem_profile_rate_addr = uint64(libpf.Address(procOffsets.Mem_profile_rate_addr) + bias)
 		log.Infof("attach go PID %d with mbuckets 0x%x memprofilerate 0x%x", pid, procOffsets.Mbuckets_addr, procOffsets.Mem_profile_rate_addr)
 	}
+	procOffsets.Bias = uint64(bias)
 	if err := ebpf.UpdateProcData(libpf.Go, pid, unsafe.Pointer(&procOffsets)); err != nil {
 		return nil, err
 	}
