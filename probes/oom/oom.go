@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"unsafe"
 
 	cebpf "github.com/cilium/ebpf"
@@ -84,6 +85,7 @@ type Probe struct {
 	// originOOM is the dynamically-assigned origin ID for OOM.
 	originOOM uint16
 
+	mtx            sync.Mutex
 	queuedProfiles []samples.SnapshotProfile
 }
 
@@ -135,6 +137,8 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace) bool {
 		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate))
 	}
 
+	op.mtx.Lock()
+	defer op.mtx.Unlock()
 	log.Infof("queued OOM profile for PID %d with %d entries", trace.PID, len(entries))
 	op.queuedProfiles = append(op.queuedProfiles, samples.SnapshotProfile{
 		ProfileType: oomProfileType,
@@ -189,6 +193,8 @@ func (op *Probe) PostHandleTrace(_ *libpf.Trace) {
 
 // ProduceSnapshots implements tracer.SnapshotSource. Returns queued OOM profiles.
 func (op *Probe) ProduceSnapshots() []samples.SnapshotProfile {
+	op.mtx.Lock()
+	defer op.mtx.Unlock()
 	profiles := op.queuedProfiles
 	op.queuedProfiles = nil
 	log.Infof("producing %d OOM profiles", len(profiles))
