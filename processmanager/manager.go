@@ -130,6 +130,7 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 
 	pm := &ProcessManager{
 		interpreterTracerEnabled: em.NumInterpreterLoaders() > 0,
+		threadContextEnabled:     !cfg.InterpretersConfig.ThreadContext.IsDisabled(),
 		eim:                      em,
 		interpreters:             interpreters,
 		exitEvents:               make(map[libpf.PID]times.KTime),
