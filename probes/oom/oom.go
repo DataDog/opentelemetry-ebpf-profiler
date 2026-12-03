@@ -347,6 +347,7 @@ func (op *Probe) Unload() error {
 		err = errors.Join(err, op.taskMap.Close())
 		op.taskMap = nil
 	}
+	op.bucketMmap = nil
 	for _, l := range op.links {
 		err = errors.Join(err, l.Close())
 	}
