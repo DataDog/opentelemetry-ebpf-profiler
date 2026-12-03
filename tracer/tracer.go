@@ -1421,17 +1421,22 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 	variableData := raw[traceHeaderSize : traceHeaderSize+int(ptr.Variable_data_end)]
 
 	trace := t.tracePool.Get().(*libpf.EbpfTrace)
-	*trace = libpf.EbpfTrace{
-		Comm:      libpf.NewComm(ptr.Comm),
-		TraceID:   *(*libpf.TraceID)(unsafe.Pointer(&ptr.Trace_id)),
-		SpanID:    *(*libpf.SpanID)(unsafe.Pointer(&ptr.Span_id)),
-		PID:       libpf.PID(ptr.Pid),
-		TID:       libpf.PID(ptr.Tid),
-		Origin:    ptr.Origin,
-		KTime:     int64(ptr.Ktime),
-		CpuID:     ptr.Cpu_id,
-		NumFrames: ptr.Num_frames,
-	}
+	// Reset header and slice/map fields without zeroing FrameDataBuf (24 KiB);
+	// ContextValues, KernelFrames, and FrameData are sliced and overwritten
+	// below from raw BPF variable data.
+	trace.CustomLabels = nil
+	trace.Comm = libpf.NewComm(ptr.Comm)
+	trace.ContextValues = nil
+	trace.KernelFrames = nil
+	trace.FrameData = nil
+	trace.KTime = int64(ptr.Ktime)
+	trace.CpuID = ptr.Cpu_id
+	trace.TID = libpf.PID(ptr.Tid)
+	trace.PID = libpf.PID(ptr.Pid)
+	trace.NumFrames = ptr.Num_frames
+	trace.Origin = ptr.Origin
+	trace.TraceID = *(*libpf.TraceID)(unsafe.Pointer(&ptr.Trace_id))
+	trace.SpanID = *(*libpf.SpanID)(unsafe.Pointer(&ptr.Span_id))
 
 	if t.origins.lookup(trace.Origin) == nil {
 		return nil, fmt.Errorf("origin %d: %w", trace.Origin, errOriginUnexpected)
