@@ -440,6 +440,7 @@ func (t *Tracer) Close() {
 
 	t.processManager.Close()
 	t.kernelSymbolizer.Close()
+	closeEBPFResources(t.ebpfMaps, t.ebpfProgs)
 	t.signalDone()
 }
 
