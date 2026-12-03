@@ -110,7 +110,7 @@ type ProcessManager struct {
 	// frameCache stores mappings from BPF frames or raw kernel frame addresses to
 	// the symbolized frames. This avoids re-doing symbolization of frames that we
 	// have recently seen already.
-	frameCache *lru.LRU[frameCacheKey, libpf.Frames]
+	frameCache frameCache
 
 	// kernelSymbols resolves raw kernel frame addresses.
 	kernelSymbols kallsyms.Resolver

@@ -92,7 +92,7 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 	}
 	elfInfoCache.SetLifetime(elfInfoCacheTTL)
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](cfg.FrameCacheSize, hashFrameCacheKey)
+	frameCache, err := newFrameCache(cfg.FrameCacheSize, hashFrameCacheKey)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create frameCache: %v", err)
 	}
