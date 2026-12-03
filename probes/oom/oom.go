@@ -212,6 +212,9 @@ func (op *Probe) PostHandleTrace(_ *libpf.Trace) {
 func (op *Probe) ProduceSnapshots() []samples.SnapshotProfile {
 	op.mtx.Lock()
 	defer op.mtx.Unlock()
+	if len(op.queuedProfiles) == 0 {
+		return nil
+	}
 	profiles := op.queuedProfiles
 	op.queuedProfiles = nil
 	log.Infof("producing %d OOM profiles", len(profiles))
