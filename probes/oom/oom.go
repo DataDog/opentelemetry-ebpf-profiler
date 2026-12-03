@@ -191,7 +191,7 @@ func parseBucket(
 	h.Reset()
 	for x := range nstk {
 		sample.Frames.Append(&libpf.Frame{
-			Type:            libpf.GoFrame,
+			Type:            libpf.NativeFrame,
 			AddressOrLineno: libpf.AddressOrLineno(bucket.Stack(x) - bias),
 		})
 		_, _ = h.Write(fileIDBytes)
