@@ -9,13 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 	"unsafe"
 
 	cebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
-	"github.com/zeebo/xxh3"
-	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -27,7 +24,8 @@ import (
 )
 
 const (
-	oomOriginVar = "origin_id_oom"
+	oomOriginVar     = "origin_id_oom"
+	maxFrameDataAddr = 0xfffffffffffff // 52-bit address field in EbpfFrame header
 )
 
 var oomProfileType = &samples.TypeMetadata{
@@ -77,6 +75,12 @@ func scaleHeapSample(count, avgSize, rate int64) (int64, int64) {
 	return int64(float64(count) * scale), int64(float64(count*avgSize) * scale)
 }
 
+var (
+	_ tracer.Probe             = (*Probe)(nil)
+	_ tracer.TraceHandlerHooks = (*Probe)(nil)
+	_ tracer.TraceExpander     = (*Probe)(nil)
+)
+
 // Probe implements tracer.Probe for OOM profiling.
 type Probe struct {
 	links      []link.Link
@@ -85,9 +89,6 @@ type Probe struct {
 
 	// originOOM is the dynamically-assigned origin ID for OOM.
 	originOOM uint16
-
-	mtx            sync.Mutex
-	queuedProfiles []samples.SnapshotProfile
 }
 
 // New creates an oom probe.
@@ -99,26 +100,36 @@ func (op *Probe) Origin() uint16 {
 	return op.originOOM
 }
 
-func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace, procMeta process.Meta, resourceAttrs attribute.Set) bool {
+func (op *Probe) PreHandleTrace(_ *libpf.EbpfTrace) bool {
+	return false
+}
+
+func (op *Probe) PostHandleTrace(_ *libpf.Trace) {}
+
+// ExpandTrace implements tracer.TraceExpander. It unpacks the Go memory
+// profile buckets dumped by eBPF into mbuckets_data and emits each bucket as a
+// normal native EbpfTrace so ProcessManager.HandleTrace attaches process
+// metadata, resolves FrameMappings, handles return addresses, and reports it.
+func (op *Probe) ExpandTrace(trace *libpf.EbpfTrace, emit func(*libpf.EbpfTrace)) {
 	defer func() {
+		if op.bucketMmap == nil {
+			return
+		}
 		// clear out the first bucket header entry, so eBPF side knows we are done with the data
 		if _, err := op.bucketMmap.WriteAt(make([]byte, unsafe.Sizeof(support.GoBucketHeader{})), 0); err != nil {
 			log.Warnf("error clearing first OOM bucket header mmap: %s", err)
 		}
 	}()
 
-	if len(trace.ContextValues) < 4 {
+	if len(trace.ContextValues) < 5 {
 		log.Warnf("ignoring invalid sized OOM eBPF trace for PID %d", trace.PID)
-		return false
+		return
 	}
 	numBuckets := trace.ContextValues[0]
 	isGo126 := trace.ContextValues[1] == 1
 	memProfileRate := trace.ContextValues[2]
 	bias := trace.ContextValues[3]
-
-	var traceBuf [24]byte
-	h := xxh3.New128()
-	fileIDBytes := libpf.FileID{}.Bytes()
+	fileID := trace.ContextValues[4]
 
 	// TODO this would be better if we didn't have to copy the data out
 	// map entries are always the size of Go126Bucket
@@ -131,35 +142,32 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace, procMeta process.Meta, r
 		bucket = (*support.GoBucket)(unsafe.Pointer(&buf[0]))
 	}
 
-	entries := make([]samples.SnapshotSample, 0, numBuckets)
+	var subTrace libpf.EbpfTrace
+	subTrace.PID = trace.PID
+	subTrace.TID = trace.TID
+	subTrace.Comm = trace.Comm
+	subTrace.KTime = trace.KTime
+	subTrace.CpuID = trace.CpuID
+	subTrace.Origin = trace.Origin
+	var ctxVals [4]uint64
+
+	var emitted uint64
 	for i := range numBuckets {
 		n, err := op.bucketMmap.ReadAt(buf, int64(i*bucketSize))
 		if err != nil {
 			log.Warnf("error reading OOM bucket mmap: bucket=%d offset=%d: %s", i, i*bucketSize, err)
-			return false
+			return
 		}
 		if uint64(n) < bucketSize {
 			log.Warnf("insufficient data reading OOM bucket mmap: offset=%d expected=%d received=%d", i*bucketSize, bucketSize, n)
-			return false
+			return
 		}
 
-		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate, bias))
+		populateBucketTrace(&subTrace, &ctxVals, bucket, memProfileRate, bias, fileID)
+		emit(&subTrace)
+		emitted++
 	}
-	for i := range entries {
-		entries[i].ResourceKey.ContainerID = procMeta.ContainerID
-		entries[i].ResourceKey.ExecutablePath = procMeta.Executable
-		entries[i].ResourceAttrs = resourceAttrs
-		entries[i].EnvVars = procMeta.EnvVariables
-	}
-
-	op.mtx.Lock()
-	defer op.mtx.Unlock()
-	log.Infof("queued OOM profile for PID %d with %d entries", trace.PID, len(entries))
-	op.queuedProfiles = append(op.queuedProfiles, samples.SnapshotProfile{
-		ProfileType: oomProfileType,
-		Samples:     entries,
-	})
-	return false
+	log.Infof("processed OOM profile for PID %d with %d buckets", trace.PID, emitted)
 }
 
 type goBucket interface {
@@ -170,54 +178,44 @@ type goBucket interface {
 	ObjectSize() uint64
 }
 
-func parseBucket(
-	pid libpf.PID,
+func populateBucketTrace(
+	dst *libpf.EbpfTrace,
+	ctxVals *[4]uint64,
 	bucket goBucket,
-	h *xxh3.Hasher128,
-	traceBuf *[24]byte,
-	fileIDBytes []byte,
 	memProfileRate uint64,
 	bias uint64,
-) samples.SnapshotSample {
+	fileID uint64,
+) {
+	ctxVals[0] = bucket.AllocObjects()
+	ctxVals[1] = bucket.FreeObjects()
+	ctxVals[2] = bucket.ObjectSize()
+	ctxVals[3] = memProfileRate
+	dst.ContextValues = ctxVals[:]
+
 	nstk := bucket.StackSize()
-	sample := samples.SnapshotSample{
-		ResourceKey: samples.ResourceKey{
-			PID: int64(pid),
-		},
-		Frames:        make(libpf.Frames, 0, nstk),
-		ContextValues: []uint64{bucket.AllocObjects(), bucket.FreeObjects(), bucket.ObjectSize(), memProfileRate},
-	}
-
-	h.Reset()
+	frameData := dst.FrameDataBuf[:0]
 	for x := range nstk {
-		sample.Frames.Append(&libpf.Frame{
-			Type:            libpf.NativeFrame,
-			AddressOrLineno: libpf.AddressOrLineno(bucket.Stack(x) - bias),
-		})
-		_, _ = h.Write(fileIDBytes)
-		n := putUint64(traceBuf[:], bucket.Stack(x))
-		_, _ = h.Write(traceBuf[:n])
+		pc := bucket.Stack(x)
+		if pc < bias {
+			continue
+		}
+		elfVA := pc - bias
+		if elfVA > maxFrameDataAddr {
+			continue
+		}
+		// All PCs in runtime.mbuckets are return PCs; setting
+		// FrameFlagReturnAddress lets ProcessManager.convertFrame resolve the
+		// mapping using elfVA and decrement the address by 1 before reporting.
+		header := libpf.NewEbpfFrameHeader(
+			libpf.NativeFrame,
+			support.FrameFlagReturnAddress,
+			2,
+			elfVA,
+		)
+		frameData = append(frameData, header, fileID)
 	}
-	sample.TraceHash, _ = libpf.TraceHashFromBytes(h.Sum(traceBuf[:0]))
-
-	return sample
-}
-
-func (op *Probe) PostHandleTrace(_ *libpf.Trace) {
-	// do nothing, should never be called
-}
-
-// ProduceSnapshots implements tracer.SnapshotSource. Returns queued OOM profiles.
-func (op *Probe) ProduceSnapshots() []samples.SnapshotProfile {
-	op.mtx.Lock()
-	defer op.mtx.Unlock()
-	if len(op.queuedProfiles) == 0 {
-		return nil
-	}
-	profiles := op.queuedProfiles
-	op.queuedProfiles = nil
-	log.Infof("producing %d OOM profiles", len(profiles))
-	return profiles
+	dst.NumFrames = uint16(len(frameData) / 2)
+	dst.FrameData = frameData
 }
 
 // Load implements tracer.Probe. It loads the oom eBPF programs.
@@ -355,15 +353,4 @@ func (op *Probe) Unload() error {
 	}
 	op.links = nil
 	return err
-}
-
-func putUint64(b []byte, v uint64) int {
-	for i := range 8 {
-		b[i] = byte(v)
-		v >>= 8
-		if v == 0 {
-			return i + 1
-		}
-	}
-	return 8
 }

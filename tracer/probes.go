@@ -9,11 +9,9 @@ import (
 	"fmt"
 
 	cebpf "github.com/cilium/ebpf"
-	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/process"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -391,12 +389,22 @@ type TraceHandlerHooks interface {
 	//
 	// Return true to continue with normal symbolization and reporting, or
 	// false to consume the trace (it will not be symbolized or reported).
-	PreHandleTrace(trace *libpf.EbpfTrace, procMeta process.Meta, resourceAttrs attribute.Set) bool
+	PreHandleTrace(trace *libpf.EbpfTrace) bool
 
 	// PostHandleTrace is called after symbolization and reporting for traces
 	// with a matching origin. Handlers that need the trace hash should call
 	// trace.Hash(), which memoizes the result across callers.
 	PostHandleTrace(trace *libpf.Trace)
+}
+
+// TraceExpander is an optional interface that a TraceHandlerHooks
+// implementation may satisfy to expand a single incoming eBPF trigger trace
+// into multiple synthetic traces (for example, unpacking a batch of Go memory
+// profile buckets from an mmap'd BPF array on OOM). Each trace passed to emit
+// is processed through ProcessManager.HandleTrace as a normal trace, getting
+// process metadata, frame mappings, caching, and reporting automatically.
+type TraceExpander interface {
+	ExpandTrace(trace *libpf.EbpfTrace, emit func(*libpf.EbpfTrace))
 }
 
 // ProbeRegistrar lets a Probe register one or more origin IDs during Load.

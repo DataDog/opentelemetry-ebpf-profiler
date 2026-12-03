@@ -210,6 +210,7 @@ type GoRuntimeOffsets struct {
 	Mbuckets_addr          uint64
 	Mem_profile_rate_addr  uint64
 	Bias                   uint64
+	File_id                uint64
 	Go126_mbuckets         bool
 	Pad_cgo_0              [7]byte
 }

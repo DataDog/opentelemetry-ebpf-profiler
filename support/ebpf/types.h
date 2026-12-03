@@ -903,6 +903,7 @@ typedef struct GoRuntimeOffsets {
   u64 mbuckets_addr;
   u64 mem_profile_rate_addr;
   u64 bias;
+  u64 file_id;
   bool go126_mbuckets;
 } GoRuntimeOffsets;
 

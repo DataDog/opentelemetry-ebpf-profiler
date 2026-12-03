@@ -9,26 +9,20 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zeebo/xxh3"
-	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/process"
-	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/support"
 )
 
-func bucketToSample(pid libpf.PID, bucket goBucket) samples.SnapshotSample {
-	var traceBuf [24]byte
-	return parseBucket(pid, bucket, xxh3.New128(), &traceBuf, libpf.FileID{}.Bytes(), 1, 0)
-}
-
-func TestBucketToSample(t *testing.T) {
-	const pid = libpf.PID(4242)
+func TestPopulateBucketTrace(t *testing.T) {
+	const (
+		bias   = uint64(0x555555153000)
+		fileID = uint64(0x1122334455667788)
+	)
 
 	var fullStk [128]uint64
 	for i := range fullStk {
-		fullStk[i] = uint64(0x401000 + i*16)
+		fullStk[i] = bias + uint64(0x401000+i*16)
 	}
 
 	makeBucket := func(nstk uint64) *support.GoBucket {
@@ -50,9 +44,11 @@ func TestBucketToSample(t *testing.T) {
 		return b
 	}
 
-	baseline128 := bucketToSample(pid, makeBucket(128))
-	require.Len(t, baseline128.Frames, 128)
-	assert.False(t, baseline128.TraceHash.IsZero())
+	var baselineTrace libpf.EbpfTrace
+	var baselineCtx [4]uint64
+	populateBucketTrace(&baselineTrace, &baselineCtx, makeBucket(128), 1, bias, fileID)
+	require.Equal(t, uint16(128), baselineTrace.NumFrames)
+	require.Len(t, baselineTrace.FrameData, 256)
 
 	tests := []struct {
 		name          string
@@ -104,37 +100,40 @@ func TestBucketToSample(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bucket := makeBucket(tc.nstk)
-			sample := bucketToSample(pid, bucket)
+			var trace libpf.EbpfTrace
+			var ctxVals [4]uint64
+			populateBucketTrace(&trace, &ctxVals, makeBucket(tc.nstk), 1, bias, fileID)
 
-			assert.Equal(t, int64(pid), sample.ResourceKey.PID)
-			assert.Equal(t, []uint64{17, 6, 4096, 1}, sample.ContextValues)
-			require.Len(t, sample.Frames, tc.wantFrames)
-			assert.Equal(t, tc.wantFrames, cap(sample.Frames))
+			assert.Equal(t, []uint64{17, 6, 4096, 1}, trace.ContextValues)
+			assert.Equal(t, uint16(tc.wantFrames), trace.NumFrames)
+			require.Len(t, trace.FrameData, tc.wantFrames*2)
 
 			if tc.checkFramePCs {
-				for i := range tc.wantFrames {
-					f := sample.Frames[i].Value()
-					assert.Equal(t, libpf.GoFrame, f.Type)
-					assert.Equal(t, libpf.AddressOrLineno(fullStk[i]), f.AddressOrLineno)
+				idx := 0
+				for frames := libpf.EbpfFrame(trace.FrameData); len(frames) > 0; frames = frames[frames.Length():] {
+					f := frames[:frames.Length()]
+					assert.Equal(t, libpf.NativeFrame, f.Type())
+					assert.True(t, f.Flags().ReturnAddress())
+					assert.Equal(t, uint8(2), f.Length())
+					assert.Equal(t, fullStk[idx]-bias, f.Data())
+					assert.Equal(t, fileID, f.Variable(0))
+					idx++
 				}
-			}
-
-			if tc.wantFrames > 0 {
-				assert.False(t, sample.TraceHash.IsZero())
+				assert.Equal(t, tc.wantFrames, idx)
 			}
 
 			if tc.checkMatch128 {
-				assert.Equal(t, baseline128.TraceHash, sample.TraceHash)
-				assert.Equal(t, baseline128.Frames, sample.Frames)
+				assert.Equal(t, baselineTrace.FrameData, trace.FrameData)
 			}
 		})
 	}
 }
 
-func TestPreHandleTraceEmptyContextValues(t *testing.T) {
+func TestExpandTraceEmptyContextValues(t *testing.T) {
 	op := New()
-	keep := op.PreHandleTrace(&libpf.EbpfTrace{PID: 123}, process.Meta{}, attribute.Set{})
-	assert.False(t, keep)
-	assert.Empty(t, op.ProduceSnapshots())
+	emitted := 0
+	op.ExpandTrace(&libpf.EbpfTrace{PID: 123}, func(*libpf.EbpfTrace) {
+		emitted++
+	})
+	assert.Zero(t, emitted)
 }

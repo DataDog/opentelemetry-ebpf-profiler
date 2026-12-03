@@ -25,6 +25,7 @@ typedef struct oom_profile_task {
   u64 mbuckets_addr;
   u64 mem_profile_rate_addr;
   u64 bias;
+  u64 file_id;
   bool go126_bucket;
 } oom_profile_task;
 
@@ -70,6 +71,7 @@ int mark_victim_handler(u64 *ctx)
     .mbuckets_addr         = go_offsets->mbuckets_addr,
     .mem_profile_rate_addr = go_offsets->mem_profile_rate_addr,
     .bias                  = go_offsets->bias,
+    .file_id               = go_offsets->file_id,
     .go126_bucket          = go_offsets->go126_mbuckets,
   };
   if (bpf_map_update_elem(&profile_task, &pid, &oomtask, BPF_ANY)) {
@@ -215,7 +217,7 @@ int signal_deliver_handler(u64 *ctx)
   DEBUG_PRINT("read %ld buckets", buckets_read);
 
   Trace *trace = &record->trace;
-  u64 *values  = push_context_values(trace, 4);
+  u64 *values  = push_context_values(trace, 5);
   if (!values) {
     DEBUG_PRINT("error pushing context values pid=%u", pid);
     return 0;
@@ -224,6 +226,7 @@ int signal_deliver_handler(u64 *ctx)
   values[1] = oomtask->go126_bucket ? 1 : 0;
   values[2] = (u64)mem_profile_rate;
   values[3] = oomtask->bias;
+  values[4] = oomtask->file_id;
   send_trace(ctx, trace);
   return 0;
 }

@@ -32,8 +32,25 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/probes/oom"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
+
+type oomTraceRecord struct {
+	trace *libpf.Trace
+	meta  samples.TraceEventMeta
+}
+
+type oomTestReporter struct {
+	records []oomTraceRecord
+}
+
+func (r *oomTestReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceEventMeta) error {
+	metaCopy := *meta
+	metaCopy.ContextValues = append([]uint64(nil), meta.ContextValues...)
+	r.records = append(r.records, oomTraceRecord{trace: trace, meta: metaCopy})
+	return nil
+}
 
 var (
 	//go:embed go_oom
@@ -68,9 +85,11 @@ func Test_GoOOM(t *testing.T) {
 	cfg := interpreterconfig.NoInterpreters()
 	cfg.Go.Disabled = false
 	cfg.Go.Labels.Disabled = true
+	rep := &oomTestReporter{}
 	trc, err := tracer.NewTracer(ctx, &tracer.Config{
 		Intervals:              &mockIntervals{},
 		InterpretersConfig:     cfg,
+		TraceReporter:          rep,
 		SamplesPerSecond:       20,
 		ProbabilisticInterval:  100,
 		ProbabilisticThreshold: 100,
@@ -144,16 +163,17 @@ TraceLoop:
 				assert.NotZero(t, trace.ContextValues[0])
 			}
 			trc.HandleTrace(trace)
-			snapshots := trc.CollectSnapshots()
-			if assert.Len(t, snapshots, 1) {
-				if assert.NotEmpty(t, snapshots[0].Samples) {
-					for sidx, sample := range snapshots[0].Samples {
-						assert.Equal(t, pid, int(sample.ResourceKey.PID), "sample %d", sidx)
-						assert.False(t, sample.TraceHash.IsZero(), "sample %d", sidx)
-						assert.NotEmpty(t, sample.Frames, "sample %d", sidx)
-						if assert.Len(t, sample.ContextValues, 4, "sample %d", sidx) {
-							assert.Positive(t, sample.ContextValues[3], "sample %d", sidx)
-						}
+			if assert.NotEmpty(t, rep.records) {
+				for sidx, rec := range rep.records {
+					assert.Equal(t, libpf.PID(pid), rec.meta.PID, "sample %d", sidx)
+					assert.NotEqual(t, libpf.NullString, rec.meta.ExecutablePath, "sample %d", sidx)
+					assert.False(t, rec.trace.Hash().IsZero(), "sample %d", sidx)
+					assert.NotEmpty(t, rec.trace.Frames, "sample %d", sidx)
+					for fidx, uf := range rec.trace.Frames {
+						assert.True(t, uf.Value().Mapping.Valid(), "sample %d frame %d", sidx, fidx)
+					}
+					if assert.Len(t, rec.meta.ContextValues, 4, "sample %d", sidx) {
+						assert.Positive(t, rec.meta.ContextValues[3], "sample %d", sidx)
 					}
 				}
 			}
