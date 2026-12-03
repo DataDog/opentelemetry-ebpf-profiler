@@ -291,10 +291,10 @@ func trimMappingPath(path string) string {
 func iterateMappings(mapsFile io.Reader, callback func(m RawMapping) bool) (uint32, error) {
 	numParseErrors := uint32(0)
 	scanner := bufio.NewScanner(mapsFile)
-	scanBuf := libpf.GetBuffer(4096)
+	scanBuf := libpf.GetBuffer(32768)
 	defer libpf.PutBuffer(scanBuf)
 
-	scanner.Buffer(scanBuf, 8192)
+	scanner.Buffer(scanBuf, 32768)
 	for scanner.Scan() {
 		var fields [6]string
 		var addrs [2]string
@@ -558,8 +558,16 @@ func (sp *systemProcess) getMappingFile(m *RawMapping) (*os.File, error) {
 		}
 		return f, nil
 	}
-	filename := fmt.Sprintf("%smap_files/%x-%x", sp.procBase, m.Vaddr, m.Vaddr+m.Length)
-	return os.Open(filename)
+	var buf [128]byte
+	return os.Open(string(sp.appendMapFilesPath(buf[:0], m)))
+}
+
+func (sp *systemProcess) appendMapFilesPath(buf []byte, m *RawMapping) []byte {
+	b := append(buf[:0], sp.procBase...)
+	b = append(b, "map_files/"...)
+	b = strconv.AppendUint(b, m.Vaddr, 16)
+	b = append(b, byte(45))
+	return strconv.AppendUint(b, m.Vaddr+m.Length, 16)
 }
 
 func (sp *systemProcess) OpenMappingFile(m *RawMapping) (fs.File, error) {
@@ -570,6 +578,20 @@ func (sp *systemProcess) OpenMappingFile(m *RawMapping) (fs.File, error) {
 }
 
 func (sp *systemProcess) GetMappingFileLastModified(m *RawMapping) int64 {
+	if !m.IsFileBacked() {
+		return 0
+	}
+	if !sp.mainThreadExit {
+		// /proc/<pid>/map_files/<start>-<end> is a kernel-managed magic symlink
+		// pointing directly to the mapped inode; stat(2) reads mtime in one syscall
+		// without opening an fd or registering an os.File finalizer.
+		var buf [128]byte
+		var st unix.Stat_t
+		if err := unix.Stat(string(sp.appendMapFilesPath(buf[:0], m)), &st); err == nil {
+			return st.Mtim.Nano()
+		}
+		return 0
+	}
 	f, err := sp.getMappingFile(m)
 	if err != nil {
 		return 0

@@ -701,8 +701,6 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 			return true
 		}
 
-		m.Path = libpf.Intern(m.Path).String()
-
 		if mappingNeeded {
 			var fm libpf.FrameMapping
 			if oldm, ok := mpRemove[m.Vaddr]; ok {
@@ -713,6 +711,7 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 			}
 			newMapping := false
 			if !fm.Valid() {
+				m.Path = libpf.Intern(m.Path).String()
 				newMapping = true
 				// Error is expected for non-ELF files (e.g. PE DLL);
 				// fm will be invalid and the mapping skipped below but will enter the interpreter mappings block.
