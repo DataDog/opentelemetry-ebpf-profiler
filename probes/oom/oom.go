@@ -146,11 +146,10 @@ func (op *Probe) PreHandleTrace(trace *libpf.EbpfTrace, procMeta process.Meta, r
 		entries = append(entries, parseBucket(trace.PID, bucket, h, &traceBuf, fileIDBytes, memProfileRate, bias))
 	}
 	for i := range entries {
-		entry := entries[i]
-		entry.ResourceKey.ContainerID = procMeta.ContainerID
-		entry.ResourceKey.ExecutablePath = procMeta.Executable
-		entry.ResourceAttrs = resourceAttrs
-		entry.EnvVars = procMeta.EnvVariables
+		entries[i].ResourceKey.ContainerID = procMeta.ContainerID
+		entries[i].ResourceKey.ExecutablePath = procMeta.Executable
+		entries[i].ResourceAttrs = resourceAttrs
+		entries[i].EnvVars = procMeta.EnvVariables
 	}
 
 	op.mtx.Lock()
