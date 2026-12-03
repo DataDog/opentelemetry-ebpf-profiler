@@ -606,6 +606,14 @@ func (pm *ProcessManager) RefreshProcessContext(pr process.Process, address uint
 	pm.mu.Lock()
 	info.processContext = updated
 	pm.mu.Unlock()
+
+	// If a thread-context schema just appeared and no threadcontext instance is
+	// attached yet, the publisher may have been dlopen'd after initial sync.
+	// Resync mappings once to discover and attach otel_thread_ctx_v1.
+	if pm.threadContextEnabled && old.ThreadLabelDecoder() == nil &&
+		updated.ThreadLabelDecoder() != nil && !pm.ebpf.HasProcData(libpf.ThreadContext, pid) {
+		pm.SynchronizeProcess(pr)
+	}
 }
 
 // SynchronizeProcess triggers ProcessManager to update its internal information

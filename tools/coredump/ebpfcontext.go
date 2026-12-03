@@ -104,6 +104,14 @@ func (ec *ebpfContext) addMap(mapPtr unsafe.Pointer, key any, value []byte) {
 	innerMap[key] = C.CBytes(value)
 }
 
+func (ec *ebpfContext) hasMap(mapPtr unsafe.Pointer, key any) bool {
+	if innerMap, ok := ec.maps[mapPtr]; ok {
+		_, ok = innerMap[key]
+		return ok
+	}
+	return false
+}
+
 func (ec *ebpfContext) delMap(mapPtr unsafe.Pointer, key any) {
 	if innerMap, ok := ec.maps[mapPtr]; ok {
 		if value, ok2 := innerMap[key]; ok2 {

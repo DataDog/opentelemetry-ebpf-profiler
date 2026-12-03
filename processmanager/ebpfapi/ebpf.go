@@ -21,6 +21,9 @@ type EbpfHandler interface {
 	// Embed interpreter.EbpfHandler as subset of this interface.
 	interpreter.EbpfHandler
 
+	// HasProcData reports whether the interpreter eBPF map for typ has an entry for pid.
+	HasProcData(typ libpf.InterpreterType, pid libpf.PID) bool
+
 	// RemoveReportedPID removes a PID from the reported_pids eBPF map.
 	RemoveReportedPID(pid libpf.PID)
 

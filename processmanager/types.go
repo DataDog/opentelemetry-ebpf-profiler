@@ -66,6 +66,9 @@ type ProcessManager struct {
 	// interpreterTracerEnabled indicates if at last one non-native tracer is loaded.
 	interpreterTracerEnabled bool
 
+	// threadContextEnabled indicates if the thread context interpreter is enabled.
+	threadContextEnabled bool
+
 	// eim stores per executable (file ID) information.
 	eim *eim.ExecutableInfoManager
 

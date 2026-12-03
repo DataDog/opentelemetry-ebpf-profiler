@@ -174,6 +174,18 @@ func (impl *ebpfMapsImpl) getInterpreterTypeMap(typ libpf.InterpreterType) (*ceb
 	}
 }
 
+// HasProcData reports whether the interpreter eBPF map for typ has an entry for pid.
+func (impl *ebpfMapsImpl) HasProcData(typ libpf.InterpreterType, pid libpf.PID) bool {
+	ebpfMap, err := impl.getInterpreterTypeMap(typ)
+	if err != nil || ebpfMap == nil {
+		return false
+	}
+
+	pid32 := uint32(pid)
+	val, err := ebpfMap.LookupBytes(unsafe.Pointer(&pid32))
+	return err == nil && val != nil
+}
+
 // UpdateProcData adds the given PID specific data to the specified interpreter data eBPF map.
 func (impl *ebpfMapsImpl) UpdateProcData(typ libpf.InterpreterType, pid libpf.PID,
 	data unsafe.Pointer,

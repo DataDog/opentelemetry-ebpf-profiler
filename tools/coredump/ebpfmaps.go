@@ -81,28 +81,43 @@ func (emc *ebpfMapsCoredump) UpdateProcData(t libpf.InterpreterType, pid libpf.P
 	return nil
 }
 
-func (emc *ebpfMapsCoredump) DeleteProcData(t libpf.InterpreterType, pid libpf.PID) error {
+func procDataMapPtr(t libpf.InterpreterType) unsafe.Pointer {
 	switch t {
 	case libpf.Perl:
-		emc.ctx.delMap(unsafe.Pointer(&C.perl_procs), C.u32(pid))
+		return unsafe.Pointer(&C.perl_procs)
 	case libpf.PHP:
-		emc.ctx.delMap(unsafe.Pointer(&C.php_procs), C.u32(pid))
+		return unsafe.Pointer(&C.php_procs)
 	case libpf.Python:
-		emc.ctx.delMap(unsafe.Pointer(&C.py_procs), C.u32(pid))
+		return unsafe.Pointer(&C.py_procs)
 	case libpf.HotSpot:
-		emc.ctx.delMap(unsafe.Pointer(&C.hotspot_procs), C.u32(pid))
+		return unsafe.Pointer(&C.hotspot_procs)
 	case libpf.Ruby:
-		emc.ctx.delMap(unsafe.Pointer(&C.ruby_procs), C.u32(pid))
+		return unsafe.Pointer(&C.ruby_procs)
 	case libpf.V8:
-		emc.ctx.delMap(unsafe.Pointer(&C.v8_procs), C.u32(pid))
+		return unsafe.Pointer(&C.v8_procs)
 	case libpf.BEAM:
-		emc.ctx.delMap(unsafe.Pointer(&C.beam_procs), C.u32(pid))
+		return unsafe.Pointer(&C.beam_procs)
 	case libpf.Go:
-		emc.ctx.delMap(unsafe.Pointer(&C.go_procs), C.u32(pid))
+		return unsafe.Pointer(&C.go_procs)
 	case libpf.LuaJIT:
-		emc.ctx.delMap(unsafe.Pointer(&C.luajit_procs), C.u32(pid))
+		return unsafe.Pointer(&C.luajit_procs)
 	case libpf.ThreadContext:
-		emc.ctx.delMap(unsafe.Pointer(&C.thread_context_procs), C.u32(pid))
+		return unsafe.Pointer(&C.thread_context_procs)
+	default:
+		return nil
+	}
+}
+
+func (emc *ebpfMapsCoredump) HasProcData(t libpf.InterpreterType, pid libpf.PID) bool {
+	if mapPtr := procDataMapPtr(t); mapPtr != nil {
+		return emc.ctx.hasMap(mapPtr, C.u32(pid))
+	}
+	return false
+}
+
+func (emc *ebpfMapsCoredump) DeleteProcData(t libpf.InterpreterType, pid libpf.PID) error {
+	if mapPtr := procDataMapPtr(t); mapPtr != nil {
+		emc.ctx.delMap(mapPtr, C.u32(pid))
 	}
 
 	return nil

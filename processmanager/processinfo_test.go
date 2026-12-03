@@ -89,6 +89,10 @@ func (h *testEbpfHandler) DeleteProcData(libpf.InterpreterType, libpf.PID) error
 	return nil
 }
 
+func (h *testEbpfHandler) HasProcData(libpf.InterpreterType, libpf.PID) bool {
+	return false
+}
+
 func (h *testEbpfHandler) UpdatePidInterpreterMapping(
 	libpf.PID, lpm.Prefix, uint8, host.FileID, uint64,
 ) error {
