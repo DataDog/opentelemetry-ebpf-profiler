@@ -147,8 +147,11 @@ int signal_deliver_handler(u64 *ctx)
 
   u32 zero_index   = 0;
   Go126Bucket *mbp = bpf_map_lookup_elem(&mbuckets_data, &zero_index);
+  if (!mbp) {
+    return 0;
+  }
   if (mbp->header.allnext != 0) {
-    DEBUG_PRINT("another mbuckets read in progress");
+    DEBUG_PRINT("OOM: another mbuckets read in progress");
     return 0;
   }
 
