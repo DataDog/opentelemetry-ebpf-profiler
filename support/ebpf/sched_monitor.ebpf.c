@@ -10,6 +10,7 @@
 BPF_RODATA_VAR(u8, process_lineage_enabled, 0)
 BPF_RODATA_VAR(u32, task_pid_offset, 0)
 BPF_RODATA_VAR(u32, task_tgid_offset, 0)
+BPF_RODATA_VAR(FamilyIterLayout, family_iter_layout, {})
 
 static inline EBPF_INLINE bool read_pid_level(u64 task, u64 *pid, u32 *level)
 {
@@ -35,18 +36,14 @@ static inline EBPF_INLINE bool comm_matches(const char *comm, const char *name, 
 
 #define COMM_IS(name) comm_matches(comm, name, sizeof(name))
 
-static inline EBPF_INLINE bool is_tini(const char *comm)
-{
-  return COMM_IS("tini") || COMM_IS("tini-static") || COMM_IS("docker-init");
-}
-
 static inline EBPF_INLINE bool is_app(const char *comm)
 {
   return comm[0] && !COMM_IS("sh") && !COMM_IS("bash") && !COMM_IS("dash") && !COMM_IS("ash") &&
          !COMM_IS("zsh") && !COMM_IS("busybox") && !COMM_IS("pause") && !COMM_IS("runc") &&
-         !COMM_IS("runc:[2:INIT]") && !is_tini(comm) && !COMM_IS("dumb-init") &&
-         !COMM_IS("systemd") && !COMM_IS("init") && !COMM_IS("supervisord") &&
-         !COMM_IS("s6-svscan");
+         !COMM_IS("runc:[2:INIT]") && !COMM_IS("tini") && !COMM_IS("tini-static") &&
+         !COMM_IS("docker-init") && !COMM_IS("dumb-init") && !COMM_IS("systemd") &&
+         !COMM_IS("init") && !COMM_IS("supervisord") && !COMM_IS("s6-svscan") &&
+         !COMM_IS("s6-supervise") && !COMM_IS("runsvdir") && !COMM_IS("runsv");
 }
 
 #undef COMM_IS
@@ -70,9 +67,7 @@ int family_fork(u64 *args)
     return 0;
 
   FamilyState *from = bpf_map_lookup_elem(&process_lineage, &creator);
-  if (!from || from->kind == FAMILY_TINI_CHILD)
-    return 0;
-  if (bpf_get_current_cgroup_id() != from->cgroup_id)
+  if (!from || bpf_get_current_cgroup_id() != from->cgroup_id)
     return 0;
 
   // A forked process can only stay in this PID namespace or enter a deeper one.
@@ -88,11 +83,8 @@ int family_fork(u64 *args)
 
   FamilyState state = {.cgroup_id = from->cgroup_id, .epoch = from->epoch};
   ProcessBirth root = {};
-  if (from->kind == FAMILY_TINI) {
-    // A direct Tini child becomes a root only after its own app exec.
-    state.ref_start_time = creator.start_time;
-    state.ref_tgid       = creator.tgid;
-    state.kind           = FAMILY_TINI_CHILD;
+  if (from->kind == FAMILY_LAUNCHER) {
+    state.kind = FAMILY_LAUNCHER;
   } else if (current_family(&creator, from, &root)) {
     state.ref_start_time = root.start_time;
     state.ref_tgid       = root.tgid;
@@ -128,8 +120,6 @@ int family_exec(UNUSED void *ctx)
     old = bpf_map_lookup_elem(&process_lineage, &birth);
     if (!old || old->kind == FAMILY_MEMBER)
       return 0;
-    if (old->kind == FAMILY_ROOT && !old->from_tini)
-      goto forget;
   }
 
   char comm[16] = {};
@@ -137,21 +127,14 @@ int family_exec(UNUSED void *ctx)
   u64 now       = bpf_ktime_get_ns();
   if (!cgroup || bpf_get_current_comm(comm, sizeof(comm)))
     goto forget;
+  if (old && old->cgroup_id != cgroup)
+    goto forget;
 
   FamilyState state = {.cgroup_id = cgroup, .epoch = now};
-  if (namespace_tgid == 1 && is_tini(comm)) {
-    state.kind = FAMILY_TINI;
-  } else if (old && (old->cgroup_id != cgroup || !live_tini(old))) {
-    goto forget;
-  } else if (is_app(comm)) {
+  if (is_app(comm)) {
     state.kind = FAMILY_ROOT;
-    if (old) {
-      state.ref_start_time = old->ref_start_time;
-      state.ref_tgid       = old->ref_tgid;
-      state.from_tini      = 1;
-    }
-  } else if (old && old->kind == FAMILY_TINI_CHILD) {
-    return 0;
+  } else if (namespace_tgid == 1 || (old && old->kind == FAMILY_LAUNCHER)) {
+    state.kind = FAMILY_LAUNCHER;
   } else {
     goto forget;
   }
@@ -160,6 +143,91 @@ int family_exec(UNUSED void *ctx)
 
 forget:
   bpf_map_delete_elem(&process_lineage, &birth);
+  return 0;
+}
+
+struct seq_file;
+struct bpf_iter_meta {
+  struct seq_file *seq;
+  u64 session_id;
+  u64 seq_num;
+};
+struct bpf_iter__task {
+  struct bpf_iter_meta *meta;
+  struct task_struct *task;
+};
+
+// One-shot startup iterator emitting containerized thread-group leaders with exact kernel births.
+SEC("iter/task")
+int family_iter_task(struct bpf_iter__task *ctx)
+{
+  struct seq_file *seq = ctx->meta->seq;
+  u64 task             = (u64)ctx->task;
+  if (!task)
+    return 0;
+
+  u32 tid  = 0;
+  u32 tgid = 0;
+  if (
+    bpf_probe_read_kernel(&tid, sizeof(tid), (void *)(task + task_pid_offset)) ||
+    bpf_probe_read_kernel(&tgid, sizeof(tgid), (void *)(task + task_tgid_offset)) || !tid ||
+    tid != tgid)
+    return 0;
+
+  u64 pid   = 0;
+  u32 level = 0;
+  if (!read_pid_level(task, &pid, &level) || !level)
+    return 0;
+
+  u64 upid =
+    pid + pid_namespace_layout.pid_numbers_offset + (u64)level * pid_namespace_layout.upid_size;
+  FamilyTaskSnapshot snap = {.tgid = tgid, .ns_level = level};
+  if (
+    bpf_probe_read_kernel(
+      &snap.ns_tgid, sizeof(snap.ns_tgid), (void *)(upid + pid_namespace_layout.upid_nr_offset)) ||
+    bpf_probe_read_kernel(
+      &snap.start_time, sizeof(snap.start_time), (void *)(task + task_start_time_offset)) ||
+    !snap.start_time)
+    return 0;
+
+  u64 css  = 0;
+  u64 cgrp = 0;
+  u64 kn   = 0;
+  if (
+    bpf_probe_read_kernel(
+      &css, sizeof(css), (void *)(task + family_iter_layout.task_cgroups_offset)) ||
+    !css ||
+    bpf_probe_read_kernel(
+      &cgrp, sizeof(cgrp), (void *)(css + family_iter_layout.css_set_dfl_cgrp_offset)) ||
+    !cgrp ||
+    bpf_probe_read_kernel(&kn, sizeof(kn), (void *)(cgrp + family_iter_layout.cgroup_kn_offset)) ||
+    !kn ||
+    bpf_probe_read_kernel(
+      &snap.cgroup_id,
+      sizeof(snap.cgroup_id),
+      (void *)(kn + family_iter_layout.kernfs_node_id_offset)) ||
+    !snap.cgroup_id)
+    return 0;
+
+  bpf_probe_read_kernel(
+    snap.comm, sizeof(snap.comm), (void *)(task + family_iter_layout.task_comm_offset));
+
+  u64 parent = 0;
+  if (
+    !bpf_probe_read_kernel(
+      &parent, sizeof(parent), (void *)(task + family_iter_layout.task_real_parent_offset)) &&
+    parent) {
+    u64 ppid = 0;
+    bpf_probe_read_kernel(
+      &snap.parent_tgid, sizeof(snap.parent_tgid), (void *)(parent + task_tgid_offset));
+    bpf_probe_read_kernel(
+      &snap.parent_start_time,
+      sizeof(snap.parent_start_time),
+      (void *)(parent + task_start_time_offset));
+    read_pid_level(parent, &ppid, &snap.parent_ns_level);
+  }
+
+  bpf_seq_write(seq, &snap, sizeof(snap));
   return 0;
 }
 

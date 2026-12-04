@@ -1154,6 +1154,16 @@ typedef struct PIDNamespaceLayout {
   u32 pid_namespace_inum_offset;
 } PIDNamespaceLayout;
 
+// FamilyIterLayout contains kernel structure offsets used by the startup task iterator.
+typedef struct FamilyIterLayout {
+  u32 task_real_parent_offset;
+  u32 task_comm_offset;
+  u32 task_cgroups_offset;
+  u32 css_set_dfl_cgrp_offset;
+  u32 cgroup_kn_offset;
+  u32 kernfs_node_id_offset;
+} FamilyIterLayout;
+
 // PIDPage represents the key of the eBPF map pid_page_to_mapping_info.
 typedef struct PIDPage {
   u32 prefixLen; // Number of bits for pid and page that defines the

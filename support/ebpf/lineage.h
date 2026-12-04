@@ -10,25 +10,36 @@ typedef struct ProcessBirth {
 } ProcessBirth;
 
 enum {
-  FAMILY_ROOT       = 1,
-  FAMILY_MEMBER     = 2,
-  FAMILY_TINI       = 3,
-  FAMILY_TINI_CHILD = 4,
+  FAMILY_LAUNCHER = 1,
+  FAMILY_ROOT     = 2,
+  FAMILY_MEMBER   = 3,
 };
 
 // A compact 32-byte lineage entry keyed by ProcessBirth.
-// - FAMILY_ROOT: root of an app family; ref_* holds Tini's birth when from_tini is set.
+// - FAMILY_LAUNCHER: non-app shell/init/supervisor descended from container PID 1.
+// - FAMILY_ROOT: first app process in a launcher chain (or container PID 1 itself).
 // - FAMILY_MEMBER: descendant carrying ref_* = root birth and epoch = root epoch.
-// - FAMILY_TINI / FAMILY_TINI_CHILD: Tini PID-1 anchor and its direct-child candidate.
 typedef struct FamilyState {
   u64 cgroup_id;
   u64 epoch;
   u64 ref_start_time;
   u32 ref_tgid;
   u8 kind;
-  u8 from_tini;
-  u16 pad;
+  u8 pad[3];
 } FamilyState;
+
+typedef struct FamilyTaskSnapshot {
+  u64 start_time;
+  u64 parent_start_time;
+  u64 cgroup_id;
+  u32 tgid;
+  u32 parent_tgid;
+  u32 ns_tgid;
+  u32 ns_level;
+  u32 parent_ns_level;
+  char comm[16];
+  u8 pad[4];
+} FamilyTaskSnapshot;
 
 extern struct process_lineage_t {
   __uint(type, BPF_MAP_TYPE_HASH);
@@ -36,14 +47,6 @@ extern struct process_lineage_t {
   __type(key, ProcessBirth);
   __type(value, FamilyState);
 } process_lineage;
-
-static inline EBPF_INLINE bool live_tini(const FamilyState *state)
-{
-  ProcessBirth tini         = {.start_time = state->ref_start_time, .tgid = state->ref_tgid};
-  const FamilyState *anchor = bpf_map_lookup_elem(&process_lineage, &tini);
-  return anchor && anchor->kind == FAMILY_TINI && anchor->cgroup_id == state->cgroup_id &&
-         (state->kind != FAMILY_TINI_CHILD || anchor->epoch == state->epoch);
-}
 
 static inline EBPF_INLINE bool
 current_family(const ProcessBirth *birth, const FamilyState *member, ProcessBirth *root_out)

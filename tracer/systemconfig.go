@@ -54,6 +54,8 @@ type SysConfigVars struct {
 	target_pid_ns_dev        uint64
 	target_pid_ns_inode      uint64
 	pid_namespace_layout     support.PIDNamespaceLayout
+	family_iter_layout       support.FamilyIterLayout
+	has_family_iter_layout   bool
 }
 
 func (v SysConfigVars) pidNamespaceVars() []sysVar {
@@ -209,6 +211,50 @@ func parsePIDNamespaceLayout(spec *btf.Spec, layout *support.PIDNamespaceLayout)
 	return nil
 }
 
+func parseFamilyIterLayout(spec *btf.Spec, layout *support.FamilyIterLayout) error {
+	var taskStruct, cssSet, cgroup, kernfsNode *btf.Struct
+	for _, kernelType := range []struct {
+		name   string
+		target **btf.Struct
+	}{
+		{name: "task_struct", target: &taskStruct},
+		{name: "css_set", target: &cssSet},
+		{name: "cgroup", target: &cgroup},
+		{name: "kernfs_node", target: &kernfsNode},
+	} {
+		if err := spec.TypeByName(kernelType.name, kernelType.target); err != nil {
+			return fmt.Errorf("resolve kernel BTF type %s: %w", kernelType.name, err)
+		}
+	}
+
+	for _, field := range []struct {
+		typ    btf.Type
+		name   string
+		target *uint32
+	}{
+		{typ: taskStruct, name: "real_parent", target: &layout.Task_real_parent_offset},
+		{typ: taskStruct, name: "comm", target: &layout.Task_comm_offset},
+		{typ: taskStruct, name: "cgroups", target: &layout.Task_cgroups_offset},
+		{typ: cssSet, name: "dfl_cgrp", target: &layout.Css_set_dfl_cgrp_offset},
+		{typ: cgroup, name: "kn", target: &layout.Cgroup_kn_offset},
+		{typ: kernfsNode, name: "id", target: &layout.Kernfs_node_id_offset},
+	} {
+		offset, err := calculateFieldOffset(field.typ, field.name)
+		if err != nil {
+			return fmt.Errorf("resolve kernel BTF field %s.%s: %w", field.typ.TypeName(), field.name, err)
+		}
+		*field.target = uint32(offset)
+	}
+	_, idType, err := resolveBTFField(kernfsNode, "id")
+	if err != nil {
+		return err
+	}
+	if size, err := btf.Sizeof(idType); err != nil || size != 8 {
+		return fmt.Errorf("unsupported kernfs_node.id size %d: %v", size, err)
+	}
+	return nil
+}
+
 // parseBTF resolves the SystemConfig data from kernel BTF
 func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime, needProcessFamily bool,
 	pidNamespaceMode PIDNamespaceTranslationMode,
@@ -275,6 +321,11 @@ func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime, needProcess
 				return err
 			}
 			*field.target = uint32(offset)
+		}
+		if err := parseFamilyIterLayout(spec, &vars.family_iter_layout); err != nil {
+			log.Infof("Startup process-family seeding unavailable: %v", err)
+		} else {
+			vars.has_family_iter_layout = true
 		}
 	}
 
@@ -848,12 +899,16 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 		return fmt.Errorf("failed to set task_start_time_offset: %v", err)
 	}
 	if trackLineage {
-		for _, variable := range []sysVar{
+		vars := []sysVar{
 			{name: "process_lineage_enabled", val: uint8(1)},
 			{name: "pid_namespace_layout", val: rodataVars.pid_namespace_layout},
 			{name: "task_pid_offset", val: rodataVars.task_pid_offset},
 			{name: "task_tgid_offset", val: rodataVars.task_tgid_offset},
-		} {
+		}
+		if rodataVars.has_family_iter_layout {
+			vars = append(vars, sysVar{name: "family_iter_layout", val: rodataVars.family_iter_layout})
+		}
+		for _, variable := range vars {
 			if err := coll.Variables[variable.name].Set(variable.val); err != nil {
 				return fmt.Errorf("failed to set %s: %w", variable.name, err)
 			}

@@ -598,6 +598,15 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 			}
 			ebpfProgs[hook.program] = prog
 		}
+		if sysVars.has_family_iter_layout && coll.Programs[familyIterProgram] != nil {
+			prog, err := cebpf.NewProgramWithOptions(coll.Programs[familyIterProgram],
+				cebpf.ProgramOptions{LogLevel: cebpf.LogLevel(cfg.BPFVerifierLogLevel)})
+			if err != nil {
+				log.Infof("Startup process-family iterator unavailable: %v", err)
+			} else {
+				ebpfProgs[familyIterProgram] = prog
+			}
+		}
 	}
 
 	return ebpfMaps, ebpfProgs, innerMapTemplate, nil

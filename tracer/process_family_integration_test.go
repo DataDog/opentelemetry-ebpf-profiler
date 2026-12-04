@@ -24,30 +24,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 )
 
-const (
-	familyKindRoot      = 1
-	familyKindMember    = 2
-	familyKindTini      = 3
-	familyKindTiniChild = 4
-)
-
-type processBirthKey struct {
-	StartTimeNS uint64
-	TGID        libpf.PID
-	Pad         uint32
-}
-
-// familyState mirrors the kernel's 32-byte FamilyState.
-type familyState struct {
-	CgroupID     uint64
-	Epoch        uint64
-	RefStartTime uint64
-	RefTGID      libpf.PID
-	Kind         uint8
-	FromTini     uint8
-	Pad          uint16
-}
-
 type familyTestIntervals struct{}
 
 func (familyTestIntervals) MonitorInterval() time.Duration       { return time.Second }
@@ -116,7 +92,10 @@ func TestProcessFamilyLive(t *testing.T) {
 			if mode == "nested-tini" {
 				require.Equal(t, 2, pid)
 				entries := newLineageEntries(t, lineage, cgStat.Ino, before)
-				require.Len(t, entries, 2, "expected Tini anchor and direct-child candidate")
+				require.Len(t, entries, 2, "expected launcher anchor and direct child")
+				for _, v := range entries {
+					require.Equal(t, uint8(familyKindLauncher), v.Kind)
+				}
 				_, err = control.Write([]byte("e"))
 				require.NoError(t, err)
 				_, err = fmt.Fscan(output, &pid)
@@ -188,6 +167,78 @@ func TestProcessFamilyLive(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond, "reaped entries must be removed")
 		})
 	}
+
+	t.Run("preexisting-launcher-and-workers", func(t *testing.T) {
+		before := snapshotLineage(t, lineage, cgStat.Ino)
+		// Start a launcher -> app -> worker/helper tree BEFORE creating tr2.
+		cmd := exec.CommandContext(ctx, fixture, "nested-tini", tini)
+		output, err := cmd.StdoutPipe()
+		require.NoError(t, err)
+		control, err := cmd.StdinPipe()
+		require.NoError(t, err)
+		cmd.Stderr = os.Stderr
+		require.NoError(t, cmd.Start())
+		t.Cleanup(func() {
+			_ = control.Close()
+			require.NoError(t, cmd.Wait())
+		})
+		_, err = control.Write([]byte("s"))
+		require.NoError(t, err)
+		var pid int
+		_, err = fmt.Fscan(output, &pid)
+		require.NoError(t, err)
+		require.Equal(t, 2, pid)
+		_, err = control.Write([]byte("e"))
+		require.NoError(t, err)
+		_, err = fmt.Fscan(output, &pid)
+		require.NoError(t, err)
+		_, err = control.Write([]byte("w"))
+		require.NoError(t, err)
+		var w1, h1 int
+		_, err = fmt.Fscan(output, &w1, &h1)
+		require.NoError(t, err)
+
+		// Capture the exact keys observed live by tr.
+		liveEntries := newLineageEntries(t, lineage, cgStat.Ino, before)
+		require.Len(t, liveEntries, 4, "expected launcher + root + 2 members")
+
+		// Now start a fresh tracer; iter/task must seed every one of those pre-existing entries.
+		tr2, err := NewTracer(ctx, &Config{
+			Intervals:                   familyTestIntervals{},
+			InterpretersConfig:          interpreterconfig.NoInterpreters(),
+			SamplesPerSecond:            49,
+			ProcessFamilyProfiles:       true,
+			PIDNamespaceTranslationMode: PIDNamespaceTranslationModeExact,
+		})
+		require.NoError(t, err)
+		defer tr2.Close()
+
+		lineage2 := tr2.ebpfMaps[liveLineageMap]
+		var seededRootKey processBirthKey
+		var seededRootState familyState
+		for k, want := range liveEntries {
+			var got familyState
+			require.NoError(t, lineage2.Lookup(k, &got), "iter/task must seed pre-existing key %+v", k)
+			require.Equal(t, want.Kind, got.Kind)
+			require.Equal(t, want.CgroupID, got.CgroupID)
+			if want.Kind == familyKindRoot {
+				seededRootKey, seededRootState = k, got
+			}
+		}
+		for k, want := range liveEntries {
+			if want.Kind != familyKindMember {
+				continue
+			}
+			var got familyState
+			require.NoError(t, lineage2.Lookup(k, &got))
+			require.Equal(t, seededRootKey.TGID, got.RefTGID)
+			require.Equal(t, seededRootKey.StartTimeNS, got.RefStartTime)
+			require.Equal(t, seededRootState.Epoch, got.Epoch)
+		}
+
+		_, err = control.Write([]byte("q"))
+		require.NoError(t, err)
+	})
 }
 
 func snapshotLineage(t *testing.T, m *ebpf.Map, cgroupID uint64) map[processBirthKey]familyState {

@@ -101,6 +101,7 @@ const (
 type ApmSpanID C.ApmSpanID
 type ApmTraceID C.ApmTraceID
 type Event C.Event
+type FamilyIterLayout C.FamilyIterLayout
 type GolangLabel C.GolangLabel
 type OffsetRange C.OffsetRange
 type PIDPage C.PIDPage

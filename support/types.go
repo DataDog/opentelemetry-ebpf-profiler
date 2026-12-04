@@ -93,6 +93,14 @@ type ApmTraceID [16]byte
 type Event struct {
 	Type uint32
 }
+type FamilyIterLayout struct {
+	Task_real_parent_offset uint32
+	Task_comm_offset        uint32
+	Task_cgroups_offset     uint32
+	Css_set_dfl_cgrp_offset uint32
+	Cgroup_kn_offset        uint32
+	Kernfs_node_id_offset   uint32
+}
 type GolangLabel struct {
 	Key [16]uint8
 	Val [48]uint8

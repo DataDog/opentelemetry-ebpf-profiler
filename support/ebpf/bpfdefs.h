@@ -140,6 +140,7 @@ static unsigned long long (*bpf_ktime_get_ns)(void)         = (void *)BPF_FUNC_k
 static unsigned long long (*bpf_get_current_pid_tgid)(void) = (void *)BPF_FUNC_get_current_pid_tgid;
 static unsigned long long (*bpf_get_current_cgroup_id)(void) = (void *)
   BPF_FUNC_get_current_cgroup_id;
+static long (*bpf_seq_write)(void *m, const void *data, u32 len) = (void *)BPF_FUNC_seq_write;
 static long (*bpf_get_ns_current_pid_tgid)(u64 dev, u64 ino, void *info, u32 size) = (void *)
   BPF_FUNC_get_ns_current_pid_tgid;
 static int (*bpf_get_current_comm)(void *buf, int buf_size)   = (void *)BPF_FUNC_get_current_comm;

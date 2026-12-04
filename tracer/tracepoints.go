@@ -43,6 +43,11 @@ func (t *Tracer) attachProcessFamilies() error {
 		h.m[hookPoint{group: "sched", name: probe.program}] = hook
 		t.hooks.WUnlock(&h)
 	}
+	if iterProg := t.ebpfProgs[familyIterProgram]; iterProg != nil {
+		delete(t.ebpfProgs, familyIterProgram)
+		defer iterProg.Close()
+		t.seedExistingProcessFamilies(iterProg)
+	}
 	return nil
 }
 
