@@ -44,6 +44,8 @@ func openInRoot(rootPath, filePath string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), filePath), nil
 }
 
+func cgroupV2Inode(string) uint64 { return 0 }
+
 func checkInodeDeviceMapping(f *os.File, m *RawMapping) error {
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &stat); err != nil {

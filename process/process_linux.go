@@ -50,6 +50,21 @@ func openInRoot(rootPath, filePath string) (*os.File, error) {
 	return f, nil
 }
 
+// cgroupV2Inode checks the filesystem and inode using the same open directory.
+func cgroupV2Inode(path string) uint64 {
+	fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0
+	}
+	defer unix.Close(fd)
+	var fs unix.Statfs_t
+	var st unix.Stat_t
+	if unix.Fstatfs(fd, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC || unix.Fstat(fd, &st) != nil {
+		return 0
+	}
+	return st.Ino
+}
+
 // checkInodeDeviceMapping verifies that the open file f corresponds to the
 // mapping m by comparing inode and device numbers.
 func checkInodeDeviceMapping(f *os.File, m *RawMapping) error {

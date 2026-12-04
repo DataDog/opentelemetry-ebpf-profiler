@@ -238,11 +238,25 @@ func TestExtractContainerID(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.expectedContainerID, func(t *testing.T) {
 			reader := strings.NewReader(tc.line)
-			gotContainerID, err := parseContainerID(reader)
+			gotContainerID, _, err := parseContainerID(reader)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectedContainerID, gotContainerID.String())
 		})
 	}
+}
+
+func TestContainerCgroupRelPath(t *testing.T) {
+	id := libpf.Intern(strings.Repeat("a", 64))
+	rel := "kubepods.slice/cri-containerd-" + id.String() + ".scope/init"
+	assert.Equal(t, rel, containerCgroupRelPath("/"+rel, "", id))
+	assert.Empty(t, containerCgroupRelPath("/../"+rel, "", id))
+	assert.Empty(t, containerCgroupRelPath("/"+rel, "", libpf.Intern(strings.Repeat("b", 64))))
+	assert.Empty(t, containerCgroupRelPath("/", "", id))
+
+	// Private cgroup namespace: sibling paths walk out of selfRel cleanly, escapes do not.
+	selfRel := "kubepods.slice/pod-self/prof"
+	assert.Equal(t, rel, containerCgroupRelPath("/../../../"+rel, selfRel, id))
+	assert.Empty(t, containerCgroupRelPath("/../../../../"+rel, selfRel, id))
 }
 
 func TestNewEnvVarsEnricher(t *testing.T) {

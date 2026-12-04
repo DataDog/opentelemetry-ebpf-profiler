@@ -114,12 +114,22 @@ type Meta struct {
 	InternalEnvVariables map[libpf.String]libpf.String
 	// container ID retrieved from /proc/PID/cgroup
 	ContainerID libpf.String
+	// VerifiedContainer links a container ID to the cgroup directory it was read from.
+	VerifiedContainer ContainerCgroup
+	// cgroupV2Path caches the unified hierarchy path read in GetProcessMeta.
+	cgroupV2Path string
 
 	// ExtraMeta holds arbitrary key-value pairs populated by a MetaEnricher.
 	// It is nil unless an enricher is configured and explicitly sets values.
 	// Must be treated as read-only after enricher logic has executed: access is
 	// not synchronized, so concurrent writes will trigger data races.
 	ExtraMeta map[libpf.String]string
+}
+
+// ContainerCgroup is a container ID backed by an observed cgroup directory.
+type ContainerCgroup struct {
+	ID       libpf.String
+	CgroupID uint64
 }
 
 // Process is the interface to inspect ELF coredump/process.

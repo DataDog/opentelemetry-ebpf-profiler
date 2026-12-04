@@ -115,14 +115,15 @@ func (sp *systemProcess) GetExe() (libpf.String, error) {
 func (sp *systemProcess) GetProcessMeta(enrichers []MetaEnricher) Meta {
 	exePath, _ := sp.GetExe()
 
-	containerID, err := extractContainerID(sp.pid)
+	containerID, cgroupV2Path, err := extractContainerID(sp.pid)
 	if err != nil {
 		log.Debugf("Failed extracting containerID for %d: %v", sp.pid, err)
 	}
 
 	pMeta := Meta{
-		Executable:  exePath,
-		ContainerID: containerID,
+		Executable:   exePath,
+		ContainerID:  containerID,
+		cgroupV2Path: cgroupV2Path,
 	}
 
 	for _, e := range enrichers {
@@ -132,8 +133,8 @@ func (sp *systemProcess) GetProcessMeta(enrichers []MetaEnricher) Meta {
 	return pMeta
 }
 
-// parseContainerID parses cgroup v1 and v2 container IDs
-func parseContainerID(cgroupFile io.Reader) (libpf.String, error) {
+// parseContainerID parses cgroup v1 and v2 container IDs and captures any cgroup v2 path.
+func parseContainerID(cgroupFile io.Reader) (libpf.String, string, error) {
 	scanner := bufio.NewScanner(cgroupFile)
 	buf := make([]byte, 512)
 	// Providing a predefined buffer overrides the internal buffer that Scanner uses (4096 bytes).
@@ -141,8 +142,12 @@ func parseContainerID(cgroupFile io.Reader) (libpf.String, error) {
 	// With a maximum of 4096 characters path in the kernel, 8192 should be fine here. We don't
 	// expect lines in /proc/<PID>/cgroup to be longer than that.
 	scanner.Buffer(buf, 8192)
+	var cgroupV2Path string
 	for scanner.Scan() {
 		b := scanner.Bytes()
+		if bytes.HasPrefix(b, []byte("0::")) {
+			cgroupV2Path = string(b[3:])
+		}
 		if bytes.Equal(b, []byte("0::/")) {
 			continue // Skip a common case
 		}
@@ -151,25 +156,95 @@ func parseContainerID(cgroupFile io.Reader) (libpf.String, error) {
 		if len(m) == 4 {
 			sub := line[m[2]:m[3]]
 			if parts := expContainerID.FindStringSubmatchIndex(sub); len(parts) == 4 {
-				return libpf.Intern(sub[parts[2]:parts[3]]), scanner.Err()
+				return libpf.Intern(sub[parts[2]:parts[3]]), cgroupV2Path, scanner.Err()
 			}
 		}
 		log.Debugf("Could not extract container ID from line: %s", line)
 	}
 
 	// No containerID could be extracted
-	return libpf.NullString, scanner.Err()
+	return libpf.NullString, cgroupV2Path, scanner.Err()
 }
 
-// extractContainerID returns the containerID for pid (supports both cgroup v1 and v2)
-func extractContainerID(pid libpf.PID) (libpf.String, error) {
+// extractContainerID returns the containerID and any cgroup v2 path for pid.
+func extractContainerID(pid libpf.PID) (libpf.String, string, error) {
 	cgroupFile, err := os.Open(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {
-		return libpf.NullString, err
+		return libpf.NullString, "", err
 	}
 	defer cgroupFile.Close()
 
 	return parseContainerID(cgroupFile)
+}
+
+// NewContainerCgroupEnricher verifies the ID against a cgroup v2 directory when
+// collecting process metadata, not when handling each sample.
+func NewContainerCgroupEnricher() MetaEnricher {
+	base, selfRel := detectCgroupV2Root()
+	return MetaEnricherFunc(func(procBase string, meta *Meta) {
+		if meta.ContainerID == libpf.NullString || meta.VerifiedContainer.ID == meta.ContainerID {
+			return
+		}
+		rawPath := meta.cgroupV2Path
+		if rawPath == "" {
+			data, err := os.ReadFile(filepath.Join(procBase, "cgroup"))
+			if err != nil {
+				return
+			}
+			for line := range strings.SplitSeq(string(data), "\n") {
+				if p, ok := strings.CutPrefix(line, "0::"); ok {
+					rawPath = p
+					break
+				}
+			}
+		}
+		rel := containerCgroupRelPath(rawPath, selfRel, meta.ContainerID)
+		if rel == "" {
+			return
+		}
+		if inode := cgroupV2Inode(filepath.Join(base, rel)); inode != 0 {
+			meta.VerifiedContainer = ContainerCgroup{ID: meta.ContainerID, CgroupID: inode}
+		}
+	})
+}
+
+func resolveCgroupRelPath(selfRel, cgroupPath string) (string, bool) {
+	trimmed, ok := strings.CutPrefix(cgroupPath, "/")
+	if !ok {
+		return "", false
+	}
+	rel := filepath.Join(selfRel, trimmed)
+	if rel == "." {
+		return "", true
+	}
+	if rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
+}
+
+func containerCgroupRelPath(cgroupPath, selfRel string, id libpf.String) string {
+	rel, ok := resolveCgroupRelPath(selfRel, cgroupPath)
+	if !ok || rel == "" {
+		return ""
+	}
+	if match := expContainerID.FindStringSubmatch("/" + rel); len(match) == 2 && match[1] == id.String() {
+		return rel
+	}
+	return ""
+}
+
+func detectCgroupV2Root() (base, selfRel string) {
+	const hostCgroupRoot = "/proc/1/root/sys/fs/cgroup"
+	var selfStat, hostStat unix.Stat_t
+	if unix.Stat("/sys/fs/cgroup", &selfStat) == nil &&
+		unix.Stat(hostCgroupRoot, &hostStat) == nil &&
+		(selfStat.Ino != hostStat.Ino || selfStat.Dev != hostStat.Dev) {
+		if rel, _, err := findSelfHostCgroupPath(hostCgroupRoot, selfStat); err == nil && rel != "" {
+			return hostCgroupRoot, rel
+		}
+	}
+	return "/sys/fs/cgroup", ""
 }
 
 // cgroupRootInode returns the inode of /proc/<pid>/root/sys/fs/cgroup, which identifies
@@ -239,6 +314,15 @@ func NewSelfContainerIDEnricher() (MetaEnricher, error) {
 		}
 		if ino == selfCgroupIno {
 			meta.ContainerID = selfContainerID
+			if rel, ok := resolveCgroupRelPath("", meta.cgroupV2Path); ok {
+				cgroupIno := selfCgroupIno
+				if rel != "" {
+					cgroupIno = cgroupV2Inode(filepath.Join("/sys/fs/cgroup", rel))
+				}
+				if cgroupIno != 0 {
+					meta.VerifiedContainer = ContainerCgroup{ID: selfContainerID, CgroupID: cgroupIno}
+				}
+			}
 		} else {
 			log.Debugf("Process %s cgroup inode (%d) doesn't match profiler (%d)", procBase, ino, selfCgroupIno)
 		}
@@ -260,9 +344,16 @@ func detectSelfContainerIDViaInode() (libpf.String, uint64, error) {
 	if err := unix.Stat("/sys/fs/cgroup", &selfStat); err != nil {
 		return libpf.NullString, 0, fmt.Errorf("failed to stat /sys/fs/cgroup: %w", err)
 	}
-	selfIno := selfStat.Ino
+	_, matched, err := findSelfHostCgroupPath(hostCgroupRoot, selfStat)
+	if err != nil {
+		return libpf.NullString, 0, err
+	}
+	return matched, selfStat.Ino, nil
+}
 
-	var matched libpf.String
+func findSelfHostCgroupPath(hostCgroupRoot string, selfStat unix.Stat_t) (string, libpf.String, error) {
+	var matchedRel string
+	var matchedID libpf.String
 	err := filepath.WalkDir(hostCgroupRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if d == nil {
@@ -277,18 +368,21 @@ func detectSelfContainerIDViaInode() (libpf.String, uint64, error) {
 		if err := unix.Stat(path, &st); err != nil {
 			return nil
 		}
-		if st.Ino == selfIno {
+		if st.Ino == selfStat.Ino && st.Dev == selfStat.Dev {
+			if rel, err := filepath.Rel(hostCgroupRoot, path); err == nil && rel != "." {
+				matchedRel = rel
+			}
 			if parts := expContainerID.FindStringSubmatch(path); len(parts) == 2 {
-				matched = libpf.Intern(parts[1])
+				matchedID = libpf.Intern(parts[1])
 			}
 			return filepath.SkipAll
 		}
 		return nil
 	})
 	if err != nil {
-		return libpf.NullString, 0, fmt.Errorf("failed to walk host cgroup tree: %w", err)
+		return "", libpf.NullString, fmt.Errorf("failed to walk host cgroup tree: %w", err)
 	}
-	return matched, selfIno, nil
+	return matchedRel, matchedID, nil
 }
 
 func trimMappingPath(path string) string {
