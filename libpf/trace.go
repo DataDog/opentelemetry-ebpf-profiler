@@ -222,6 +222,9 @@ type EbpfTrace struct {
 	Origin           uint16
 	APMTraceID       APMTraceID
 	APMTransactionID APMTransactionID
+	ProcessFamily    ProcessFamily
+	ProcessCgroupID  uint64
+	FamilyIsRoot     bool
 }
 
 type EbpfFrame []uint64

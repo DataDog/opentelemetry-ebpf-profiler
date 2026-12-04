@@ -47,6 +47,8 @@ type SysConfigVars struct {
 	vma_vm_flags_offset      uint32
 	task_group_leader_offset uint32
 	task_start_time_offset   uint32
+	task_pid_offset          uint32
+	task_tgid_offset         uint32
 	pid_ns_translation_mode  uint8
 	target_pid_ns_level      uint32
 	target_pid_ns_dev        uint64
@@ -208,7 +210,7 @@ func parsePIDNamespaceLayout(spec *btf.Spec, layout *support.PIDNamespaceLayout)
 }
 
 // parseBTF resolves the SystemConfig data from kernel BTF
-func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime bool,
+func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime, needProcessFamily bool,
 	pidNamespaceMode PIDNamespaceTranslationMode,
 ) error {
 	fh, err := os.Open("/sys/kernel/btf/vmlinux")
@@ -241,10 +243,10 @@ func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime bool,
 		}
 	}
 
-	needPIDNamespaceLayout := pidNamespaceMode == PIDNamespaceTranslationModeAuto ||
+	needPIDNamespaceLayout := needProcessFamily || pidNamespaceMode == PIDNamespaceTranslationModeAuto ||
 		pidNamespaceMode == PIDNamespaceTranslationModeRecursive
 
-	if needProcessStartTime || needPIDNamespaceLayout {
+	if needProcessStartTime || needProcessFamily || needPIDNamespaceLayout {
 		groupLeaderOffset, err := calculateFieldOffset(taskStruct, "group_leader")
 		if err != nil {
 			return err
@@ -252,7 +254,7 @@ func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime bool,
 		vars.task_group_leader_offset = uint32(groupLeaderOffset)
 	}
 
-	if needProcessStartTime {
+	if needProcessStartTime || needProcessFamily {
 		startTimeOffset, err := calculateFieldOffset(taskStruct, "start_time")
 		if err != nil {
 			return err
@@ -260,13 +262,30 @@ func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime bool,
 		vars.task_start_time_offset = uint32(startTimeOffset)
 	}
 
+	if needProcessFamily {
+		for _, field := range []struct {
+			name   string
+			target *uint32
+		}{
+			{name: "pid", target: &vars.task_pid_offset},
+			{name: "tgid", target: &vars.task_tgid_offset},
+		} {
+			offset, err := calculateFieldOffset(taskStruct, field.name)
+			if err != nil {
+				return err
+			}
+			*field.target = uint32(offset)
+		}
+	}
+
 	if needPIDNamespaceLayout {
 		if err := parsePIDNamespaceLayout(spec, &vars.pid_namespace_layout); err != nil {
-			if pidNamespaceMode == PIDNamespaceTranslationModeRecursive {
+			if needProcessFamily || pidNamespaceMode == PIDNamespaceTranslationModeRecursive {
 				return err
 			}
 			log.Infof("Recursive PID namespace translation unavailable, using exact namespace translation: %s", err)
-		} else {
+		} else if pidNamespaceMode == PIDNamespaceTranslationModeAuto ||
+			pidNamespaceMode == PIDNamespaceTranslationModeRecursive {
 			vars.pid_ns_translation_mode = ebpfPIDNSTranslationModeRecursive
 		}
 	}
@@ -498,20 +517,23 @@ func getCurrentNS(filename string) (dev, ino uint64, err error) {
 }
 
 func determineSysConfig(coll *cebpf.CollectionSpec, maps map[string]*cebpf.Map,
-	kmod *kallsyms.Module, interpretersConfig interpreterconfig.Config, needProcessStartTime bool,
+	kmod *kallsyms.Module, interpretersConfig interpreterconfig.Config, needProcessStartTime, needProcessFamily bool,
 	pidNamespaceMode PIDNamespaceTranslationMode, vars *SysConfigVars,
 ) error {
 	needTPBase := !interpretersConfig.Perl.IsDisabled() ||
 		!interpretersConfig.Python.IsDisabled() ||
 		!interpretersConfig.Ruby.IsDisabled() ||
 		!interpretersConfig.Go.IsLabelsDisabled()
-	err := parseBTF(vars, needTPBase, needProcessStartTime, pidNamespaceMode)
+	err := parseBTF(vars, needTPBase, needProcessStartTime, needProcessFamily, pidNamespaceMode)
 	if err != nil {
 		if pidNamespaceMode == PIDNamespaceTranslationModeRecursive {
 			return fmt.Errorf("recursive PID namespace translation requires readable kernel BTF with task and PID namespace layout: %w", err)
 		}
 		if needProcessStartTime {
 			return fmt.Errorf("process age filter requires kernel BTF to resolve task_struct offsets: %w", err)
+		}
+		if needProcessFamily {
+			return fmt.Errorf("process family requires kernel BTF to resolve task_struct offsets: %w", err)
 		}
 
 		log.Infof("Using binary analysis (BTF not available: %s)", err)
@@ -691,6 +713,7 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 	if cfg.FilterMinProcessAge < 0 {
 		return fmt.Errorf("filter minimum process age must be non-negative: %s", cfg.FilterMinProcessAge)
 	}
+	trackLineage := cfg.ProcessFamilyProfiles
 	pidNamespaceMode := cfg.PIDNamespaceTranslationMode
 	pidNamespaceTranslation := pidNamespaceMode != PIDNamespaceTranslationModeNone
 
@@ -713,7 +736,7 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 		targetPIDNamespaceDev = dev
 		targetPIDNamespaceInode = ino
 		ebpfMode = ebpfPIDNSTranslationModeExact
-		log.Infof("PID namespace translation enabled (dev=%d, ino=%d), only process traces visible in the profiler namespace will be collected", dev, ino)
+		log.Infof("PID namespace translation enabled (dev=%d, ino=%d), only process traces visible in the profiler namespace will be collected", targetPIDNamespaceDev, targetPIDNamespaceInode)
 
 		// Set initial PID namespace variables before prepareAnalysis so that system analysis
 		// probes (which run in the profiler's PID namespace) can resolve the profiler process's PID.
@@ -788,7 +811,7 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 
 	if err := determineSysConfig(
 		systemAnalysisColl, maps, kmod, cfg.InterpretersConfig, cfg.FilterMinProcessAge > 0,
-		pidNamespaceMode, &rodataVars,
+		trackLineage, pidNamespaceMode, &rodataVars,
 	); err != nil {
 		return fmt.Errorf("failed to determine system configs: %v", err)
 	}
@@ -823,6 +846,18 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 	}
 	if err := coll.Variables["task_start_time_offset"].Set(rodataVars.task_start_time_offset); err != nil {
 		return fmt.Errorf("failed to set task_start_time_offset: %v", err)
+	}
+	if trackLineage {
+		for _, variable := range []sysVar{
+			{name: "process_lineage_enabled", val: uint8(1)},
+			{name: "pid_namespace_layout", val: rodataVars.pid_namespace_layout},
+			{name: "task_pid_offset", val: rodataVars.task_pid_offset},
+			{name: "task_tgid_offset", val: rodataVars.task_tgid_offset},
+		} {
+			if err := coll.Variables[variable.name].Set(variable.val); err != nil {
+				return fmt.Errorf("failed to set %s: %w", variable.name, err)
+			}
+		}
 	}
 
 	*out = rodataVars

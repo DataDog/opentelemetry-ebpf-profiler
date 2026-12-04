@@ -163,20 +163,25 @@ type TLSVarInfo struct {
 	Pad_cgo_0  [1]byte
 }
 type Trace struct {
-	Pid                uint32
-	Tid                uint32
-	Ktime              uint64
-	Comm               [16]uint8
-	Apm_transaction_id [8]byte
-	Apm_trace_id       [16]byte
-	Cpu_id             uint32
-	Kernel_frame_end   uint16
-	Frame_data_end     uint16
-	Golang_label_end   uint16
-	Variable_data_end  uint16
-	Num_frames         uint16
-	Origin             uint16
-	Value              uint64
+	Pid                      uint32
+	Tid                      uint32
+	Ktime                    uint64
+	Comm                     [16]uint8
+	Apm_transaction_id       [8]byte
+	Apm_trace_id             [16]byte
+	Cpu_id                   uint32
+	Kernel_frame_end         uint16
+	Frame_data_end           uint16
+	Golang_label_end         uint16
+	Variable_data_end        uint16
+	Num_frames               uint16
+	Origin                   uint16
+	Value                  uint64
+	Process_cgroup_id      uint64
+	Family_root_start_time uint64
+	Family_epoch           uint64
+	Family_root_tgid       uint32
+	Family_flags           uint32
 }
 type UnwindInfo struct {
 	Flags       uint8
@@ -348,8 +353,8 @@ type V8ProcInfo struct {
 
 const (
 	Sizeof_StackDelta    = 0x4
-	Sizeof_TraceHeader   = 0x50
-	Sizeof_TraceWithData = 0x50 + 0x6280
+	Sizeof_TraceHeader   = 0x70
+	Sizeof_TraceWithData = 0x70 + 0x6280
 	Sizeof_GolangLabel   = 0x40
 
 	sizeof_ApmIntProcInfo        = 0x8

@@ -2,9 +2,183 @@
 // report the stopping of a process.
 
 #include "bpfdefs.h"
+#include "lineage.h"
 #include "tracemgmt.h"
 
 #include "types.h"
+
+BPF_RODATA_VAR(u8, process_lineage_enabled, 0)
+BPF_RODATA_VAR(u32, task_pid_offset, 0)
+BPF_RODATA_VAR(u32, task_tgid_offset, 0)
+
+static inline EBPF_INLINE bool read_pid_level(u64 task, u64 *pid, u32 *level)
+{
+  return !bpf_probe_read_kernel(
+           pid, sizeof(*pid), (void *)(task + pid_namespace_layout.task_thread_pid_offset)) &&
+         *pid &&
+         !bpf_probe_read_kernel(
+           level, sizeof(*level), (void *)(*pid + pid_namespace_layout.pid_level_offset)) &&
+         *level <= 32;
+}
+
+struct process_lineage_t process_lineage SEC(".maps");
+
+static inline EBPF_INLINE bool comm_matches(const char *comm, const char *name, u32 size)
+{
+#pragma unroll
+  for (u32 i = 0; i < size; ++i) {
+    if (comm[i] != name[i])
+      return false;
+  }
+  return true;
+}
+
+#define COMM_IS(name) comm_matches(comm, name, sizeof(name))
+
+static inline EBPF_INLINE bool is_tini(const char *comm)
+{
+  return COMM_IS("tini") || COMM_IS("tini-static") || COMM_IS("docker-init");
+}
+
+static inline EBPF_INLINE bool is_app(const char *comm)
+{
+  return comm[0] && !COMM_IS("sh") && !COMM_IS("bash") && !COMM_IS("dash") && !COMM_IS("ash") &&
+         !COMM_IS("zsh") && !COMM_IS("busybox") && !COMM_IS("pause") && !COMM_IS("runc") &&
+         !COMM_IS("runc:[2:INIT]") && !is_tini(comm) && !COMM_IS("dumb-init") &&
+         !COMM_IS("systemd") && !COMM_IS("init") && !COMM_IS("supervisord") &&
+         !COMM_IS("s6-svscan");
+}
+
+#undef COMM_IS
+
+// Linux calls sched_process_fork(current, child) before the child can run.
+SEC("raw_tracepoint/sched_process_fork")
+int family_fork(u64 *args)
+{
+  u64 parent = args[0];
+  u64 child  = args[1];
+  if (parent != bpf_get_current_task() || !child)
+    return 0;
+
+  u32 tid              = 0;
+  ProcessBirth birth   = {};
+  ProcessBirth creator = {};
+  if (
+    bpf_probe_read_kernel(&tid, sizeof(tid), (void *)(child + task_pid_offset)) ||
+    bpf_probe_read_kernel(&birth.tgid, sizeof(birth.tgid), (void *)(child + task_tgid_offset)) ||
+    !birth.tgid || tid != birth.tgid || !read_current_birth(0, &creator))
+    return 0;
+
+  FamilyState *from = bpf_map_lookup_elem(&process_lineage, &creator);
+  if (!from || from->kind == FAMILY_TINI_CHILD)
+    return 0;
+  if (bpf_get_current_cgroup_id() != from->cgroup_id)
+    return 0;
+
+  // A forked process can only stay in this PID namespace or enter a deeper one.
+  // Check here, even if the child never execs.
+  u64 pid          = 0;
+  u32 parent_level = 0;
+  u32 child_level  = 0;
+  if (
+    !read_pid_level(parent, &pid, &parent_level) || !read_pid_level(child, &pid, &child_level) ||
+    parent_level != child_level || !read_leader_birth(child, &birth) ||
+    birth.start_time < from->epoch)
+    return 0;
+
+  FamilyState state = {.cgroup_id = from->cgroup_id, .epoch = from->epoch};
+  ProcessBirth root = {};
+  if (from->kind == FAMILY_TINI) {
+    // A direct Tini child becomes a root only after its own app exec.
+    state.ref_start_time = creator.start_time;
+    state.ref_tgid       = creator.tgid;
+    state.kind           = FAMILY_TINI_CHILD;
+  } else if (current_family(&creator, from, &root)) {
+    state.ref_start_time = root.start_time;
+    state.ref_tgid       = root.tgid;
+    state.kind           = FAMILY_MEMBER;
+  } else {
+    return 0;
+  }
+  bpf_map_update_elem(&process_lineage, &birth, &state, BPF_NOEXIST);
+  return 0;
+}
+
+SEC("raw_tracepoint/sched_process_exec")
+int family_exec(UNUSED void *ctx)
+{
+  u64 task           = bpf_get_current_task();
+  u64 pid            = 0;
+  u32 level          = 0;
+  ProcessBirth birth = {};
+  if (!read_current_birth(task, &birth) || !read_pid_level(task, &pid, &level) || !level)
+    return 0;
+
+  u64 upid =
+    pid + pid_namespace_layout.pid_numbers_offset + (u64)level * pid_namespace_layout.upid_size;
+  u32 namespace_tgid = 0;
+  if (bpf_probe_read_kernel(
+        &namespace_tgid,
+        sizeof(namespace_tgid),
+        (void *)(upid + pid_namespace_layout.upid_nr_offset)))
+    return 0;
+
+  FamilyState *old = (void *)0;
+  if (namespace_tgid != 1) {
+    old = bpf_map_lookup_elem(&process_lineage, &birth);
+    if (!old || old->kind == FAMILY_MEMBER)
+      return 0;
+    if (old->kind == FAMILY_ROOT && !old->from_tini)
+      goto forget;
+  }
+
+  char comm[16] = {};
+  u64 cgroup    = bpf_get_current_cgroup_id();
+  u64 now       = bpf_ktime_get_ns();
+  if (!cgroup || bpf_get_current_comm(comm, sizeof(comm)))
+    goto forget;
+
+  FamilyState state = {.cgroup_id = cgroup, .epoch = now};
+  if (namespace_tgid == 1 && is_tini(comm)) {
+    state.kind = FAMILY_TINI;
+  } else if (old && (old->cgroup_id != cgroup || !live_tini(old))) {
+    goto forget;
+  } else if (is_app(comm)) {
+    state.kind = FAMILY_ROOT;
+    if (old) {
+      state.ref_start_time = old->ref_start_time;
+      state.ref_tgid       = old->ref_tgid;
+      state.from_tini      = 1;
+    }
+  } else if (old && old->kind == FAMILY_TINI_CHILD) {
+    return 0;
+  } else {
+    goto forget;
+  }
+  bpf_map_update_elem(&process_lineage, &birth, &state, BPF_ANY);
+  return 0;
+
+forget:
+  bpf_map_delete_elem(&process_lineage, &birth);
+  return 0;
+}
+
+// Free runs after the task has been reaped, rather than at an individual
+// thread's exit. The task argument works with both formatted tracepoint layouts.
+SEC("raw_tracepoint/sched_process_free")
+int family_free(u64 *args)
+{
+  u64 task           = args[0];
+  u32 tid            = 0;
+  ProcessBirth birth = {};
+  if (
+    !task || bpf_probe_read_kernel(&tid, sizeof(tid), (void *)(task + task_pid_offset)) ||
+    bpf_probe_read_kernel(&birth.tgid, sizeof(birth.tgid), (void *)(task + task_tgid_offset)) ||
+    !tid || tid != birth.tgid || !read_leader_birth(task, &birth))
+    return 0;
+  bpf_map_delete_elem(&process_lineage, &birth);
+  return 0;
+}
 
 // See /sys/kernel/tracing/events/sched/sched_process_free/format
 // for struct layout. This is pre-6.16 format which uses a fixed-size

@@ -74,6 +74,8 @@ type Config struct {
 	FilterErrorFrames     bool
 	IncludeEnvVars        libpf.Set[string]
 	ProcessMetaEnrichers  []process.MetaEnricher
+
+	VerifyContainerCgroups bool
 }
 
 // New creates a new ProcessManager which is responsible for keeping track of loading
@@ -128,6 +130,9 @@ func New(ctx context.Context, cfg Config) (*ProcessManager, error) {
 		metaEnrichers = append(metaEnrichers, selfContainerEnricher)
 	}
 	metaEnrichers = append(metaEnrichers, cfg.ProcessMetaEnrichers...)
+	if cfg.VerifyContainerCgroups {
+		metaEnrichers = append(metaEnrichers, process.NewContainerCgroupEnricher())
+	}
 
 	pm := &ProcessManager{
 		interpreterTracerEnabled: em.NumInterpreterLoaders() > 0,
@@ -388,21 +393,24 @@ func hashFrameCacheKey(fk frameCacheKey) uint32 {
 func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *samples.TypeMetadata) *libpf.Trace {
 	procMeta, resourceAttrs := pm.metaForPID(bpfTrace.PID)
 	meta := &samples.TraceEventMeta{
-		Timestamp:      libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
-		Comm:           bpfTrace.Comm,
-		PID:            bpfTrace.PID,
-		TID:            bpfTrace.TID,
-		APMServiceName: "", // filled in below
-		CPU:            bpfTrace.CpuID,
-		ExecutablePath: procMeta.Executable,
-		ContainerID:    procMeta.ContainerID,
-		ProfileType:    profileType,
-		Value:          bpfTrace.Value,
-		EnvVars:        procMeta.EnvVariables,
-		ResourceAttrs:  resourceAttrs,
-		TraceID:        bpfTrace.APMTraceID,
-		SpanID:         bpfTrace.APMTransactionID,
-		ExtraMeta:      procMeta.ExtraMeta,
+		Timestamp:       libpf.UnixTime64(times.KTime(bpfTrace.KTime).UnixNano()),
+		Comm:            bpfTrace.Comm,
+		PID:             bpfTrace.PID,
+		TID:             bpfTrace.TID,
+		APMServiceName:  "", // filled in below
+		CPU:             bpfTrace.CpuID,
+		ExecutablePath:  procMeta.Executable,
+		ContainerID:     procMeta.ContainerID,
+		ProfileType:     profileType,
+		Value:           bpfTrace.Value,
+		ProcessFamily:   bpfTrace.ProcessFamily,
+		ProcessCgroupID: bpfTrace.ProcessCgroupID,
+		FamilyIsRoot:    bpfTrace.FamilyIsRoot,
+		EnvVars:         procMeta.EnvVariables,
+		ResourceAttrs:   resourceAttrs,
+		TraceID:         bpfTrace.APMTraceID,
+		SpanID:          bpfTrace.APMTransactionID,
+		ExtraMeta:       procMeta.ExtraMeta,
 	}
 
 	pid := bpfTrace.PID
@@ -465,6 +473,9 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 	}
 	pm.mu.RUnlock()
 
+	if procMeta.VerifiedContainer.ID == meta.ContainerID {
+		meta.ContainerCgroupID = procMeta.VerifiedContainer.CgroupID
+	}
 	meta.APMServiceName = pm.maybeNotifyAPMAgent(bpfTrace, trace, 1)
 
 	if err := pm.traceReporter.ReportTraceEvent(trace, meta); err != nil {

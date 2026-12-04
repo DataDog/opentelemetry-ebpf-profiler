@@ -125,6 +125,14 @@ const (
 	schedProcessFreeV2 = "tracepoint__sched_process_free"
 )
 
+const liveLineageMap = "process_lineage"
+
+var processFamilyHooks = [...]struct{ event, program string }{
+	{"sched_process_free", "family_free"},
+	{"sched_process_fork", "family_fork"},
+	{"sched_process_exec", "family_exec"},
+}
+
 // Shared map name according to
 // https://github.com/open-telemetry/opentelemetry-ebpf-instrumentation/blob/main/devdocs/trace-profile-correlation.md
 const (
@@ -263,6 +271,8 @@ type Config struct {
 	// FilterMinProcessAge filters samples from processes younger than this duration.
 	// A zero duration disables the filter.
 	FilterMinProcessAge time.Duration
+	// ProcessFamilyProfiles enables process-family lineage tracking for CPU samples.
+	ProcessFamilyProfiles bool
 	// KernelVersionCheck indicates whether the kernel version should be checked.
 	KernelVersionCheck bool
 	// VerboseMode indicates whether to enable verbose output of eBPF tracers.
@@ -334,6 +344,12 @@ func newTracePool() sync.Pool {
 
 // NewTracer loads eBPF code and map definitions from the ELF module at the configured path.
 func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
+	if cfg.ProcessFamilyProfiles {
+		if err := checkProcessFamilyCgroupV2(); err != nil {
+			return nil, err
+		}
+	}
+
 	kernelSymbolizer, err := kallsyms.NewSymbolizer()
 	if err != nil {
 		return nil, fmt.Errorf("failed to read kernel symbols: %v", err)
@@ -371,6 +387,8 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		FilterErrorFrames:     cfg.FilterErrorFrames,
 		IncludeEnvVars:        cfg.IncludeEnvVars,
 		ProcessMetaEnrichers:  cfg.ProcessMetaEnrichers,
+
+		VerifyContainerCgroups: cfg.ProcessFamilyProfiles,
 	})
 	if err != nil {
 		lifecycleCancel()
@@ -406,6 +424,12 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		return tracer.startMmapEventMonitor(tracer.lifecycleCtx)
 	})
 
+	if cfg.ProcessFamilyProfiles {
+		if err := tracer.attachProcessFamilies(); err != nil {
+			tracer.Close()
+			return nil, err
+		}
+	}
 	return tracer, nil
 }
 
@@ -466,6 +490,11 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 	coll, err := support.LoadCollectionSpec()
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load specification for tracers: %v", err)
+	}
+	for _, hook := range processFamilyHooks {
+		if cfg.ProcessFamilyProfiles && coll.Programs[hook.program] == nil {
+			return nil, nil, nil, fmt.Errorf("embedded eBPF object is missing %s; rebuild the BPF objects", hook.program)
+		}
 	}
 
 	if major > 6 || (major == 6 && minor >= 16) {
@@ -554,6 +583,21 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 
 	if err = removeTemporaryMaps(ebpfMaps); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to remove temporary maps: %v", err)
+	}
+	if cfg.ProcessFamilyProfiles {
+		for _, hook := range processFamilyHooks {
+			prog, err := cebpf.NewProgramWithOptions(coll.Programs[hook.program],
+				cebpf.ProgramOptions{LogLevel: cebpf.LogLevel(cfg.BPFVerifierLogLevel)})
+			if err != nil {
+				for _, loaded := range processFamilyHooks {
+					if p := ebpfProgs[loaded.program]; p != nil {
+						_ = p.Close()
+					}
+				}
+				return nil, nil, nil, fmt.Errorf("load %s: %w", hook.program, err)
+			}
+			ebpfProgs[hook.program] = prog
+		}
 	}
 
 	return ebpfMaps, ebpfProgs, innerMapTemplate, nil
@@ -731,6 +775,10 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	noPrealloc := probeNoPrealloc()
 
 	for mapName, mapSpec := range coll.Maps {
+		if mapName == liveLineageMap && !cfg.ProcessFamilyProfiles {
+			// Sampling programs still need the map relocation when lineage is off.
+			mapSpec.MaxEntries = 1
+		}
 		if mapName == "sched_times" {
 			// sched_times is owned by the off-CPU probe and created there on demand.
 			continue
@@ -1204,7 +1252,13 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 		Value:            int64(ptr.Value),
 		KTime:            int64(ptr.Ktime),
 		CpuID:            ptr.Cpu_id,
-		NumFrames:        ptr.Num_frames,
+		NumFrames:       ptr.Num_frames,
+		ProcessCgroupID: ptr.Process_cgroup_id,
+		ProcessFamily: libpf.ProcessFamily{
+			Root:  libpf.ProcessBirth{TGID: libpf.PID(ptr.Family_root_tgid), StartTimeNS: ptr.Family_root_start_time},
+			Epoch: ptr.Family_epoch,
+		},
+		FamilyIsRoot: ptr.Family_flags&1 != 0,
 	}
 
 	if t.origins.lookup(trace.Origin) == nil {

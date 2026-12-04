@@ -7,6 +7,9 @@
 #include "errors.h"
 #include "extmaps.h"
 #include "frametypes.h"
+#ifndef TESTING_COREDUMP
+  #include "lineage.h"
+#endif
 #include "types.h"
 
 #if defined(TESTING_COREDUMP)
@@ -527,6 +530,16 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
   trace->num_frames        = 0;
   trace->pid               = 0;
   trace->tid               = 0;
+
+#ifndef TESTING_COREDUMP
+  if (process_lineage_enabled) {
+    trace->process_cgroup_id      = 0;
+    trace->family_root_start_time = 0;
+    trace->family_epoch           = 0;
+    trace->family_root_tgid       = 0;
+    trace->family_flags           = 0;
+  }
+#endif
 
   trace->apm_trace_id.as_int.hi    = 0;
   trace->apm_trace_id.as_int.lo    = 0;
@@ -1198,7 +1211,8 @@ static inline EBPF_INLINE int collect_trace(
   u32 tid,
   u64 group_leader,
   u64 trace_timestamp,
-  u64 value)
+  u64 value,
+  bool stamp_lineage)
 {
   // Only continue processing the trace with a valid origin.
   if (origin == 0) {
@@ -1223,6 +1237,26 @@ static inline EBPF_INLINE int collect_trace(
   trace->tid    = tid;
   trace->ktime  = trace_timestamp;
   trace->value  = value;
+#ifndef TESTING_COREDUMP
+  if (stamp_lineage && process_lineage_enabled) {
+    ProcessBirth birth = {};
+    if (read_current_birth(group_leader, &birth)) {
+      trace->process_cgroup_id = bpf_get_current_cgroup_id();
+      FamilyState *member      = bpf_map_lookup_elem(&process_lineage, &birth);
+      ProcessBirth root        = {};
+      if (
+        member && member->cgroup_id == trace->process_cgroup_id &&
+        member->epoch <= trace_timestamp && current_family(&birth, member, &root)) {
+        trace->family_root_start_time = root.start_time;
+        trace->family_epoch           = member->epoch;
+        trace->family_root_tgid       = root.tgid;
+        trace->family_flags           = member->kind == FAMILY_ROOT ? 1 : 0;
+      }
+    }
+  }
+#else
+  (void)stamp_lineage;
+#endif
   if (bpf_get_current_comm(&(trace->comm), sizeof(trace->comm)) < 0) {
     increment_metric(metricID_ErrBPFCurrentComm);
   }

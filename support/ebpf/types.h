@@ -729,6 +729,13 @@ typedef struct Trace {
   // e.g. time in nanoseconds for off-CPU traces
   u64 value;
 
+  // Cgroup and process-family token stamped on CPU samples when enabled, or zero.
+  u64 process_cgroup_id;
+  u64 family_root_start_time;
+  u64 family_epoch;
+  u32 family_root_tgid;
+  u32 family_flags;
+
   // NOTE: both send_trace in BPF and loadBpfTrace in UM code require `variable_data`
   // to be the last item in the struct. When sending via the ringbuffer, only the
   // elements up to 'variable_data_end' are sent.

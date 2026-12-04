@@ -8,10 +8,43 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"golang.org/x/sys/unix"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 )
+
+func checkProcessFamilyCgroupV2() error {
+	var cgroupFS unix.Statfs_t
+	if err := unix.Statfs("/sys/fs/cgroup", &cgroupFS); err != nil {
+		return fmt.Errorf("check cgroup filesystem for process families: %w", err)
+	}
+	if cgroupFS.Type != unix.CGROUP2_SUPER_MAGIC {
+		return fmt.Errorf("process family profiles require cgroup v2")
+	}
+	return nil
+}
+
+func (t *Tracer) attachProcessFamilies() error {
+	for _, probe := range processFamilyHooks {
+		prog := t.ebpfProgs[probe.program]
+		delete(t.ebpfProgs, probe.program)
+		if prog != nil {
+			defer prog.Close()
+		}
+		hook, err := link.AttachRawTracepoint(link.RawTracepointOptions{
+			Name: probe.event, Program: prog,
+		})
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", probe.program, err)
+		}
+		h := t.hooks.WLock()
+		// Keep the raw family_free hook distinct from the scheduler exit monitor.
+		h.m[hookPoint{group: "sched", name: probe.program}] = hook
+		t.hooks.WUnlock(&h)
+	}
+	return nil
+}
 
 // attachToTracepoint attaches an eBPF program of type tracepoint to a tracepoint in the kernel
 // defined by group and name.
