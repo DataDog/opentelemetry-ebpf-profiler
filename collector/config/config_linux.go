@@ -61,6 +61,7 @@ type Config struct {
 	SendErrorFrames             bool                               `mapstructure:"send_error_frames"`
 	SendIdleFrames              bool                               `mapstructure:"send_idle_frames"`
 	FilterMinProcessAge         time.Duration                      `mapstructure:"filter_min_process_age"`
+	ProcessFamilyProfiles       bool                               `mapstructure:"process_family_profiles"`
 	VerboseMode                 bool                               `mapstructure:"verbose_mode"`
 	IncludeEnvVars              string                             `mapstructure:"include_env_vars"`
 	MapScaleFactor              uint                               `mapstructure:"map_scale_factor"`

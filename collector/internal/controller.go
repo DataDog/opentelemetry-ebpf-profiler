@@ -85,6 +85,7 @@ func NewController(cfg *controller.Config, rs receiver.Settings,
 		ReportInterval:         intervals.ReportInterval(),
 		ReportJitter:           cfg.ReporterJitter,
 		SamplesPerSecond:       cfg.SamplesPerSecond,
+		ProcessFamilyProfiles:  cfg.ProcessFamilyProfiles,
 	}, nextConsumer)
 	if err != nil {
 		return nil, err
