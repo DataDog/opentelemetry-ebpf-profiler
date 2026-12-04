@@ -115,6 +115,11 @@ func (r *Reader) Seek(offset int64, whence int) (int64, error) {
 	if offset < r.start {
 		return 0, errOffset
 	}
+	bufStart := r.off - int64(r.nbuf)
+	if offset >= bufStart && offset <= bufStart+int64(r.nlim) {
+		r.pos = int(offset - bufStart)
+		return offset - r.start, nil
+	}
 	r.off = offset
 	r.flush()
 	return offset - r.start, nil
