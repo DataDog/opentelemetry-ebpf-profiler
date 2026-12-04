@@ -6,7 +6,11 @@ package reporter // import "go.opentelemetry.io/ebpf-profiler/reporter"
 import (
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
+
+	"go.opentelemetry.io/collector/pdata/pprofile"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/xsync"
@@ -24,6 +28,9 @@ type baseReporter struct {
 	// version is the ScopeProfile's version.
 	version string
 
+	// bootID namespaces process-family IDs when ProcessFamilyProfiles is enabled.
+	bootID string
+
 	// runLoop handles the run loop
 	runLoop *runLoop
 
@@ -37,6 +44,51 @@ type baseReporter struct {
 	// Initialized when Start() is called. The duration of the first profile may be
 	// slightly overestimated as it includes tracer setup time before samples arrive.
 	collectionStartTime time.Time
+}
+
+func newBaseReporter(cfg *Config) (*baseReporter, error) {
+	data, err := pdata.New(cfg.SamplesPerSecond, cfg.ExtraSampleAttrProd)
+	if err != nil {
+		return nil, err
+	}
+	var bootID string
+	if cfg.ProcessFamilyProfiles {
+		raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		if err != nil {
+			return nil, fmt.Errorf("read boot ID for process lineage: %w", err)
+		}
+		bootID = strings.TrimSpace(string(raw))
+		if bootID == "" {
+			return nil, errors.New("empty boot ID for process lineage")
+		}
+	}
+	return &baseReporter{
+		cfg:         cfg,
+		name:        cfg.Name,
+		version:     cfg.Version,
+		bootID:      bootID,
+		pdata:       data,
+		traceEvents: xsync.NewRWMutex(make(samples.TraceEventsTree)),
+		runLoop: &runLoop{
+			stopSignal: make(chan libpf.Void),
+		},
+	}, nil
+}
+
+func (b *baseReporter) generateProfiles() (pprofile.Profiles, error) {
+	traceEventsPtr := b.traceEvents.WLock()
+	reportedEvents := *traceEventsPtr
+	*traceEventsPtr = make(samples.TraceEventsTree)
+	collectionEndTime := time.Now()
+	collectionStartTime := b.collectionStartTime
+	b.collectionStartTime = collectionEndTime
+	b.traceEvents.WUnlock(&traceEventsPtr)
+
+	if b.bootID != "" {
+		samples.GroupCPU(reportedEvents, b.bootID)
+	}
+	return b.pdata.Generate(reportedEvents, b.name, b.version,
+		collectionStartTime, collectionEndTime)
 }
 
 var errUnknownProfileType = errors.New("unknown trace profile type")
@@ -62,6 +114,23 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 		ExecutablePath: meta.ExecutablePath,
 	}
 	traceHash := trace.Hash()
+	var family libpf.ProcessFamily
+	var cgroupID uint64
+	var familyFlags uint8
+	if b.cfg.ProcessFamilyProfiles && meta.ProfileType.IsCPUSampling() {
+		family = meta.ProcessFamily
+		cgroupID = meta.ProcessCgroupID
+		if meta.FamilyIsRoot {
+			familyFlags |= samples.FamilyFlagRoot
+		}
+		if cgroupID != 0 && meta.ContainerCgroupID != 0 {
+			if meta.ContainerCgroupID == cgroupID {
+				familyFlags |= samples.FamilyFlagCgroupVerified
+			} else {
+				familyFlags |= samples.FamilyFlagCgroupMismatch
+			}
+		}
+	}
 
 	eventsTree := b.traceEvents.WLock()
 	defer b.traceEvents.WUnlock(&eventsTree)
@@ -83,14 +152,20 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 		rtp.Events[meta.ProfileType] = make(samples.SampleToEvents)
 	}
 
+	// PID metadata can outlive a cgroup move or PID reuse. A cached ID
+	// must not become evidence for other processes unless the directory
+	// it came from matches the exact cgroup the kernel recorded.
 	sampleKey := samples.SampleKey{
-		Hash:      traceHash,
-		Comm:      meta.Comm,
-		TID:       int64(meta.TID),
-		CPU:       int64(meta.CPU),
-		SpanID:    meta.SpanID,
-		TraceID:   meta.TraceID,
-		ExtraMeta: extraMeta,
+		Hash:            traceHash,
+		Comm:            meta.Comm,
+		TID:             int64(meta.TID),
+		CPU:             int64(meta.CPU),
+		SpanID:          meta.SpanID,
+		TraceID:         meta.TraceID,
+		ProcessFamily:   family,
+		ProcessCgroupID: cgroupID,
+		FamilyFlags:     familyFlags,
+		ExtraMeta:       extraMeta,
 	}
 	if events, exists := rtp.Events[meta.ProfileType][sampleKey]; exists {
 		events.Timestamps = append(events.Timestamps, uint64(meta.Timestamp))
@@ -98,11 +173,12 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 		return nil
 	}
 
-	rtp.Events[meta.ProfileType][sampleKey] = &samples.TraceEvents{
+	events := &samples.TraceEvents{
 		Frames:     trace.Frames,
 		Timestamps: []uint64{uint64(meta.Timestamp)},
 		Values:     []int64{meta.Value},
 		Labels:     trace.CustomLabels,
 	}
+	rtp.Events[meta.ProfileType][sampleKey] = events
 	return nil
 }

@@ -4,6 +4,7 @@
 package reporter
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -408,4 +409,145 @@ func TestCustomLabelsArePartOfSampleIdentity(t *testing.T) {
 		"tenant-a": 2,
 		"tenant-b": 1,
 	}, timestampsByLabel)
+}
+
+func TestProcessFamiliesGroupCPUAtFlush(t *testing.T) {
+	r := createTestBaseReporter(t, &Config{SamplesPerSecond: 100, ProcessFamilyProfiles: true})
+	app := libpf.ProcessBirth{TGID: 10, StartTimeNS: 1}
+	tiniApp := libpf.ProcessBirth{TGID: 40, StartTimeNS: 15}
+	appFamily := libpf.ProcessFamily{Root: app, Epoch: 10}
+	reexecFamily := libpf.ProcessFamily{Root: app, Epoch: 27}
+	tiniFamily := libpf.ProcessFamily{Root: tiniApp, Epoch: 20}
+
+	trace := &libpf.Trace{}
+	trace.Frames.Append(&libpf.Frame{Type: libpf.GoFrame, FunctionName: libpf.Intern("work")})
+	start := r.collectionStartTime
+	forward := func(pid libpf.PID, kt int64, cgroup uint64, family libpf.ProcessFamily, isRoot bool) {
+		t.Helper()
+		require.NoError(t, r.ReportTraceEvent(trace, &samples.TraceEventMeta{
+			Timestamp: libpf.UnixTime64(start.UnixNano() + kt),
+			PID:       pid, TID: pid,
+			ExecutablePath: libpf.Intern("/test/work"), ProcessFamily: family, FamilyIsRoot: isRoot,
+			ProcessCgroupID: cgroup, ContainerID: libpf.Intern("container"), ContainerCgroupID: cgroup,
+			APMServiceName: "test-app", ProfileType: profileTypeSampling,
+		}))
+	}
+	forward(10, 3, 1, libpf.ProcessFamily{}, false) // Pre-exec sample stays ungrouped.
+	forward(10, 10, 1, appFamily, true)
+	forward(20, 13, 1, appFamily, false)
+	forward(20, 14, 1, appFamily, false)
+	forward(10, 27, 1, reexecFamily, true) // Re-exec starts a new generation.
+	forward(20, 29, 1, libpf.ProcessFamily{}, false)
+	forward(40, 20, 2, tiniFamily, true)
+	forward(70, 26, 2, tiniFamily, false)
+
+	treePtr := r.traceEvents.RLock()
+	tree := *treePtr
+	r.traceEvents.RUnlock(&treePtr)
+	samples.GroupCPU(tree, "test-boot")
+
+	profiles, err := r.pdata.Generate(tree, r.name, r.version, start, start.Add(time.Second))
+	require.NoError(t, err)
+	dict := profiles.Dictionary()
+	got := make(map[string]map[int64][]int64)
+	for i := 0; i < profiles.ResourceProfiles().Len(); i++ {
+		resource := profiles.ResourceProfiles().At(i)
+		attrs := resource.Resource().Attributes()
+		id, isFamily := attrs.Get("process.family.id")
+		resourcePID, hasPID := attrs.Get("process.pid")
+		key := "ungrouped"
+		if isFamily {
+			key = id.Str()
+			require.False(t, hasPID)
+			_, hasExe := attrs.Get("process.executable.name")
+			require.False(t, hasExe)
+			svc, ok := attrs.Get("service.name")
+			require.True(t, ok)
+			require.Equal(t, "test-app", svc.Str())
+		} else {
+			require.True(t, hasPID)
+		}
+		for _, p := range resource.ScopeProfiles().At(0).Profiles().All() {
+			for _, s := range p.Samples().All() {
+				pid := resourcePID.Int()
+				if isFamily {
+					pid = 0
+					var hasExe bool
+					for _, idx := range s.AttributeIndices().All() {
+						a := dict.AttributeTable().At(int(idx))
+						switch dict.StringTable().At(int(a.KeyStrindex())) {
+						case "process.pid":
+							pid = a.Value().Int()
+						case "process.executable.name":
+							require.Equal(t, "work", a.Value().Str())
+							hasExe = true
+						}
+					}
+					require.NotZero(t, pid)
+					require.True(t, hasExe)
+				}
+				if got[key] == nil {
+					got[key] = make(map[int64][]int64)
+				}
+				for _, ts := range s.TimestampsUnixNano().AsRaw() {
+					got[key][pid] = append(got[key][pid], int64(ts)-start.UnixNano())
+				}
+			}
+		}
+	}
+	for _, procs := range got {
+		for _, ts := range procs {
+			slices.Sort(ts)
+		}
+	}
+	require.Equal(t, map[string]map[int64][]int64{
+		"test-boot/10/1/10":  {10: {10}, 20: {13, 14}},
+		"test-boot/10/1/27":  {10: {27}},
+		"test-boot/40/15/20": {40: {20}, 70: {26}},
+		"ungrouped":          {10: {3}, 20: {29}},
+	}, got)
+}
+
+func TestProcessFamiliesContainerAndServiceRules(t *testing.T) {
+	family := libpf.ProcessFamily{Root: libpf.ProcessBirth{TGID: 10, StartTimeNS: 1}, Epoch: 10}
+	cid := libpf.Intern("container")
+	exe := libpf.Intern("/app/work")
+	rootAttrs := attribute.NewSet(attribute.String("service.name", "web"), attribute.String("env", "prod"))
+
+	r := createTestBaseReporter(t, &Config{SamplesPerSecond: 100, ProcessFamilyProfiles: true})
+	start := r.collectionStartTime
+	add := func(m samples.TraceEventMeta) {
+		t.Helper()
+		m.ExecutablePath, m.ProfileType = exe, profileTypeSampling
+		m.ProcessCgroupID, m.ProcessFamily = 1, family
+		require.NoError(t, r.ReportTraceEvent(&libpf.Trace{}, &m))
+	}
+
+	// Root with populated ResourceAttrs + second row with empty ResourceAttrs (must not clobber).
+	add(samples.TraceEventMeta{PID: 10, TID: 10, FamilyIsRoot: true, ContainerID: cid, ContainerCgroupID: 1, ResourceAttrs: rootAttrs, Timestamp: libpf.UnixTime64(start.UnixNano() + 10)})
+	add(samples.TraceEventMeta{PID: 10, TID: 10, FamilyIsRoot: true, ContainerID: cid, ContainerCgroupID: 1, APMServiceName: "web", Timestamp: libpf.UnixTime64(start.UnixNano() + 11)})
+	// Worker gets container ID donated, then verified — both must merge into one sample row.
+	add(samples.TraceEventMeta{PID: 20, TID: 20, Timestamp: libpf.UnixTime64(start.UnixNano() + 20)})
+	add(samples.TraceEventMeta{PID: 20, TID: 20, ContainerID: cid, ContainerCgroupID: 1, Timestamp: libpf.UnixTime64(start.UnixNano() + 21)})
+	// Stale cgroup mismatch stays standalone.
+	add(samples.TraceEventMeta{PID: 30, TID: 30, ContainerID: cid, ContainerCgroupID: 99, Timestamp: libpf.UnixTime64(start.UnixNano() + 30)})
+	// Conflicting explicit service stays standalone.
+	add(samples.TraceEventMeta{PID: 40, TID: 40, ContainerID: cid, ContainerCgroupID: 1, APMServiceName: "billing", Timestamp: libpf.UnixTime64(start.UnixNano() + 40)})
+
+	ptr := r.traceEvents.WLock()
+	defer r.traceEvents.WUnlock(&ptr)
+	samples.GroupCPU(*ptr, "test-boot")
+
+	dest := samples.ResourceKey{FamilyID: "test-boot/10/1/10", ContainerID: cid, APMServiceName: "web"}
+	out, ok := (*ptr)[dest]
+	require.True(t, ok)
+	require.Equal(t, rootAttrs, out.ResourceAttrs)
+	require.Len(t, out.Events[profileTypeSampling], 2, "root and worker rows should merge cleanly")
+	for key, ev := range out.Events[profileTypeSampling] {
+		require.Len(t, ev.Timestamps, 2, "pid=%d should merge both observations", key.ProcessPID)
+	}
+	// Stale-cgroup PID 30 and conflicting-service PID 40 stay per-process; emptied resources are pruned.
+	require.Len(t, *ptr, 3)
+	require.Contains(t, *ptr, samples.ResourceKey{PID: 30, ExecutablePath: exe, ContainerID: cid})
+	require.Contains(t, *ptr, samples.ResourceKey{PID: 40, ExecutablePath: exe, ContainerID: cid, APMServiceName: "billing"})
 }

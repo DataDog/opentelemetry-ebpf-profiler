@@ -10,11 +10,6 @@ import (
 	"go.opentelemetry.io/collector/consumer/xconsumer"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
-
-	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/libpf/xsync"
-	"go.opentelemetry.io/ebpf-profiler/reporter/internal/pdata"
-	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 )
 
 // Assert that we implement the full Reporter interface.
@@ -29,27 +24,13 @@ type CollectorReporter struct {
 
 // NewCollector builds a new CollectorReporter
 func NewCollector(cfg *Config, nextConsumer xconsumer.Profiles) (*CollectorReporter, error) {
-	data, err := pdata.New(
-		cfg.SamplesPerSecond,
-		cfg.ExtraSampleAttrProd,
-	)
+	base, err := newBaseReporter(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	tree := make(samples.TraceEventsTree)
-
 	return &CollectorReporter{
-		baseReporter: &baseReporter{
-			cfg:         cfg,
-			name:        cfg.Name,
-			version:     cfg.Version,
-			pdata:       data,
-			traceEvents: xsync.NewRWMutex(tree),
-			runLoop: &runLoop{
-				stopSignal: make(chan libpf.Void),
-			},
-		},
+		baseReporter: base,
 		nextConsumer: nextConsumer,
 	}, nil
 }
@@ -82,17 +63,7 @@ func (r *CollectorReporter) Start(ctx context.Context) error {
 
 // reportProfile creates and sends out a profile.
 func (r *CollectorReporter) reportProfile(ctx context.Context) error {
-	traceEventsPtr := r.traceEvents.WLock()
-	reportedEvents := (*traceEventsPtr)
-	newEvents := make(samples.TraceEventsTree)
-	*traceEventsPtr = newEvents
-	collectionEndTime := time.Now()
-	collectionStartTime := r.collectionStartTime
-	r.collectionStartTime = collectionEndTime
-	r.traceEvents.WUnlock(&traceEventsPtr)
-
-	profiles, err := r.pdata.Generate(reportedEvents, r.name, r.version,
-		collectionStartTime, collectionEndTime)
+	profiles, err := r.generateProfiles()
 	if err != nil {
 		log.Errorf("pdata: %v", err)
 		return nil

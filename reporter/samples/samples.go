@@ -17,16 +17,22 @@ type TraceEventMeta struct {
 	// ExtraMeta holds key-value pairs produced by a processmanager.ProcessMetaEnricher.
 	// It is nil when no enricher is configured. Consumers can access this via
 	// SampleAttrProducer.CollectExtraSampleMeta to attach process-level attributes.
-	ExtraMeta      map[libpf.String]string
-	APMServiceName string
-	ResourceAttrs  attribute.Set
-	Timestamp      libpf.UnixTime64
-	CPU            uint32
-	ProfileType    *TypeMetadata
-	Value          int64
-	PID, TID       libpf.PID
-	SpanID         libpf.APMSpanID
-	TraceID        libpf.APMTraceID
+	ExtraMeta       map[libpf.String]string
+	APMServiceName  string
+	ResourceAttrs   attribute.Set
+	Timestamp       libpf.UnixTime64
+	CPU             uint32
+	ProfileType     *TypeMetadata
+	Value           int64
+	ProcessFamily   libpf.ProcessFamily
+	ProcessCgroupID uint64
+	PID, TID        libpf.PID
+	SpanID          libpf.APMSpanID
+	TraceID         libpf.APMTraceID
+
+	// ContainerCgroupID is the verified cgroup for ContainerID; zero if unknown.
+	ContainerCgroupID uint64
+	FamilyIsRoot      bool
 }
 
 // TraceEvents holds known information about a trace.
@@ -78,7 +84,16 @@ type ResourceKey struct {
 	APMServiceName string
 
 	PID int64
+
+	// FamilyID is set only for a resource that represents a process family.
+	FamilyID string
 }
+
+const (
+	FamilyFlagRoot uint8 = 1 << iota
+	FamilyFlagCgroupVerified
+	FamilyFlagCgroupMismatch
+)
 
 // SampleKey holds a unique trace hash and its dedicated meta data.
 type SampleKey struct {
@@ -96,6 +111,14 @@ type SampleKey struct {
 
 	SpanID  libpf.APMSpanID
 	TraceID libpf.APMTraceID
+
+	ProcessFamily   libpf.ProcessFamily
+	ProcessCgroupID uint64
+	FamilyFlags     uint8
+
+	// Member identity when the resource describes a family rather than a process.
+	ProcessPID        int64
+	ProcessExecutable libpf.String
 }
 
 // TypeMetadata describes how profiling events of a particular kind
@@ -117,4 +140,10 @@ type TypeMetadata struct {
 	// ReportValues indicates whether a sample's value should be included
 	// in the exported sample (e.g. off-CPU durations).
 	ReportValues bool
+}
+
+// IsCPUSampling reports whether CPU time is represented by periodic samples.
+func (t *TypeMetadata) IsCPUSampling() bool {
+	return t.PeriodType == "cpu" && t.PeriodUnit == "nanoseconds" &&
+		t.SampleType == "samples" && t.SampleUnit == "count" && !t.ReportValues
 }

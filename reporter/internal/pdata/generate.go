@@ -269,6 +269,15 @@ func (p *Pdata) setProfile(
 		attrMgr.AppendInt(sample.AttributeIndices(),
 			semconv.CPULogicalNumberKey, int64(sampleKey.CPU))
 
+		if sampleKey.ProcessPID != 0 {
+			attrMgr.AppendInt(sample.AttributeIndices(), semconv.ProcessPIDKey, sampleKey.ProcessPID)
+		}
+		if sampleKey.ProcessExecutable != libpf.NullString {
+			exe := sampleKey.ProcessExecutable.String()
+			attrMgr.AppendOptionalString(sample.AttributeIndices(), semconv.ProcessExecutablePathKey, exe)
+			attrMgr.AppendOptionalString(sample.AttributeIndices(), semconv.ProcessExecutableNameKey, filepath.Base(exe))
+		}
+
 		if p.ExtraSampleAttrProd != nil {
 			extra := p.ExtraSampleAttrProd.ExtraSampleAttrs(attrMgr, sampleKey.ExtraMeta)
 			sample.AttributeIndices().Append(extra...)
@@ -298,6 +307,14 @@ func setResourceAttributes(dst pcommon.Map, resourceKey samples.ResourceKey,
 		dst.PutStr(string(semconv.ContainerIDKey), resourceKey.ContainerID.String())
 	}
 
+	if resourceKey.FamilyID != "" {
+		dst.PutStr("process.family.id", resourceKey.FamilyID)
+		// The members have individual process identities on their samples.
+		dst.Remove(string(semconv.ProcessPIDKey))
+		dst.Remove(string(semconv.ProcessExecutablePathKey))
+		dst.Remove(string(semconv.ProcessExecutableNameKey))
+		return
+	}
 	dst.PutInt(string(semconv.ProcessPIDKey), resourceKey.PID)
 
 	if resourceKey.ExecutablePath != libpf.NullString {
