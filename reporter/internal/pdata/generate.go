@@ -309,10 +309,15 @@ func setResourceAttributes(dst pcommon.Map, resourceKey samples.ResourceKey,
 
 	if resourceKey.FamilyID != "" {
 		dst.PutStr("process.family.id", resourceKey.FamilyID)
-		// The members have individual process identities on their samples.
+		// Members carry individual PIDs and executables on their samples; emit the
+		// family's executable name so unenriched profiles keep backend service fallback.
 		dst.Remove(string(semconv.ProcessPIDKey))
 		dst.Remove(string(semconv.ProcessExecutablePathKey))
 		dst.Remove(string(semconv.ProcessExecutableNameKey))
+		if resourceKey.ExecutablePath != libpf.NullString {
+			_, exeName := filepath.Split(resourceKey.ExecutablePath.String())
+			dst.PutStr(string(semconv.ProcessExecutableNameKey), exeName)
+		}
 		return
 	}
 	dst.PutInt(string(semconv.ProcessPIDKey), resourceKey.PID)

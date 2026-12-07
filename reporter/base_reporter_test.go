@@ -459,8 +459,11 @@ func TestProcessFamiliesGroupCPUAtFlush(t *testing.T) {
 		if isFamily {
 			key = id.Str()
 			require.False(t, hasPID)
-			_, hasExe := attrs.Get("process.executable.name")
-			require.False(t, hasExe)
+			_, hasExePath := attrs.Get("process.executable.path")
+			require.False(t, hasExePath)
+			exeName, hasExe := attrs.Get("process.executable.name")
+			require.True(t, hasExe)
+			require.Equal(t, "work", exeName.Str())
 			svc, ok := attrs.Get("service.name")
 			require.True(t, ok)
 			require.Equal(t, "test-app", svc.Str())
@@ -538,7 +541,7 @@ func TestProcessFamiliesContainerAndServiceRules(t *testing.T) {
 	defer r.traceEvents.WUnlock(&ptr)
 	samples.GroupCPU(*ptr, "test-boot")
 
-	dest := samples.ResourceKey{FamilyID: "test-boot/10/1/10", ContainerID: cid, APMServiceName: "web"}
+	dest := samples.ResourceKey{FamilyID: "test-boot/10/1/10", ContainerID: cid, ExecutablePath: exe, APMServiceName: "web"}
 	out, ok := (*ptr)[dest]
 	require.True(t, ok)
 	require.Equal(t, rootAttrs, out.ResourceAttrs)

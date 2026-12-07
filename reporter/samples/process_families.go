@@ -25,7 +25,7 @@ func GroupCPU(tree TraceEventsTree, bootID string) {
 		ids:        make(map[libpf.ProcessFamily]string),
 		containers: containers,
 	}
-	resolver.services = resolver.familyServices(tree)
+	resolver.meta = resolver.familyMeta(tree)
 
 	for resource, profiles := range tree {
 		if resource.FamilyID != "" {
@@ -78,7 +78,7 @@ type familyGrouping struct {
 	bootID     string
 	ids        map[libpf.ProcessFamily]string
 	containers map[uint64]libpf.String
-	services   map[ResourceKey]familyService
+	meta       map[ResourceKey]familyMeta
 }
 
 func (r *familyGrouping) familyID(family libpf.ProcessFamily) string {
@@ -90,29 +90,47 @@ func (r *familyGrouping) familyID(family libpf.ProcessFamily) string {
 	return id
 }
 
-type serviceConsensus struct {
-	name     string
+type valueConsensus[T comparable] struct {
+	value    T
 	conflict bool
 }
 
-func (s *serviceConsensus) observe(name string) {
-	if s.name == "" {
-		s.name = name
+func (c *valueConsensus[T]) observe(v T) {
+	var zero T
+	if v == zero {
 		return
 	}
-	s.conflict = s.conflict || s.name != name
-}
-
-type familyService struct {
-	root    serviceConsensus
-	members serviceConsensus
-}
-
-func (s familyService) preferred() serviceConsensus {
-	if s.root.name != "" {
-		return s.root
+	if c.value == zero {
+		c.value = v
+		return
 	}
-	return s.members
+	c.conflict = c.conflict || c.value != v
+}
+
+type rootConsensus[T comparable] struct {
+	root    valueConsensus[T]
+	members valueConsensus[T]
+}
+
+func (c *rootConsensus[T]) observe(isRoot bool, v T) {
+	if isRoot {
+		c.root.observe(v)
+	} else {
+		c.members.observe(v)
+	}
+}
+
+func (c rootConsensus[T]) preferred() valueConsensus[T] {
+	var zero T
+	if c.root.value != zero {
+		return c.root
+	}
+	return c.members
+}
+
+type familyMeta struct {
+	service rootConsensus[string]
+	exe     rootConsensus[libpf.String]
 }
 
 func explicitService(resource ResourceKey, attrs attribute.Set) string {
@@ -125,24 +143,24 @@ func explicitService(resource ResourceKey, attrs attribute.Set) string {
 	return ""
 }
 
-// Decide attribution before moving rows so map iteration order cannot choose a service.
-func (r *familyGrouping) familyServices(tree TraceEventsTree) map[ResourceKey]familyService {
-	services := make(map[ResourceKey]familyService)
+// Decide attribution and representative executable before moving rows so map iteration order cannot choose them.
+func (r *familyGrouping) familyMeta(tree TraceEventsTree) map[ResourceKey]familyMeta {
+	meta := make(map[ResourceKey]familyMeta)
 	for resource, profiles := range tree {
 		name := explicitService(resource, profiles.ResourceAttrs)
-		if resource.FamilyID != "" || name == "" {
+		if resource.FamilyID != "" || (name == "" && resource.ExecutablePath == libpf.NullString) {
 			continue
 		}
 		for kind, events := range profiles.Events {
 			if kind.IsCPUSampling() {
-				r.observeFamilyServices(services, resource, events, name)
+				r.observeFamilyMeta(meta, resource, events, name)
 			}
 		}
 	}
-	return services
+	return meta
 }
 
-func (r *familyGrouping) observeFamilyServices(services map[ResourceKey]familyService,
+func (r *familyGrouping) observeFamilyMeta(meta map[ResourceKey]familyMeta,
 	resource ResourceKey, events SampleToEvents, name string,
 ) {
 	for key := range events {
@@ -150,13 +168,11 @@ func (r *familyGrouping) observeFamilyServices(services map[ResourceKey]familySe
 		if dest.FamilyID == "" {
 			continue
 		}
-		service := services[dest]
-		if key.FamilyFlags&FamilyFlagRoot != 0 {
-			service.root.observe(name)
-		} else {
-			service.members.observe(name)
-		}
-		services[dest] = service
+		m := meta[dest]
+		isRoot := key.FamilyFlags&FamilyFlagRoot != 0
+		m.service.observe(isRoot, name)
+		m.exe.observe(isRoot, resource.ExecutablePath)
+		meta[dest] = m
 	}
 }
 
@@ -203,13 +219,17 @@ func (r *familyGrouping) moveCPUProfile(tree TraceEventsTree, resource ResourceK
 		if dest.FamilyID == "" {
 			continue
 		}
-		service := r.services[dest].preferred()
-		if service.conflict || (name != "" && name != service.name) {
+		m := r.meta[dest]
+		service := m.service.preferred()
+		if service.conflict || (name != "" && name != service.value) {
 			continue // Keep explicitly different services in their original profiles.
 		}
 		delete(events, key)
 
-		dest.APMServiceName = service.name
+		dest.APMServiceName = service.value
+		if exe := m.exe.preferred(); !exe.conflict && exe.value != libpf.NullString {
+			dest.ExecutablePath = exe.value
+		}
 		out := tree[dest]
 		// Copy non-empty root resource attributes without letting an empty row clobber them.
 		if key.FamilyFlags&FamilyFlagRoot != 0 && resource.ContainerID != libpf.NullString &&
