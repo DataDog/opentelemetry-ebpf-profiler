@@ -318,14 +318,13 @@ func setResourceAttributes(dst pcommon.Map, resourceKey samples.ResourceKey,
 			_, exeName := filepath.Split(resourceKey.ExecutablePath.String())
 			dst.PutStr(string(semconv.ProcessExecutableNameKey), exeName)
 		}
-		return
-	}
-	dst.PutInt(string(semconv.ProcessPIDKey), resourceKey.PID)
-
-	if resourceKey.ExecutablePath != libpf.NullString {
-		dst.PutStr(string(semconv.ProcessExecutablePathKey), resourceKey.ExecutablePath.String())
-		_, exeName := filepath.Split(resourceKey.ExecutablePath.String())
-		dst.PutStr(string(semconv.ProcessExecutableNameKey), exeName)
+	} else {
+		dst.PutInt(string(semconv.ProcessPIDKey), resourceKey.PID)
+		if resourceKey.ExecutablePath != libpf.NullString {
+			dst.PutStr(string(semconv.ProcessExecutablePathKey), resourceKey.ExecutablePath.String())
+			_, exeName := filepath.Split(resourceKey.ExecutablePath.String())
+			dst.PutStr(string(semconv.ProcessExecutableNameKey), exeName)
+		}
 	}
 
 	for key, value := range envVars {

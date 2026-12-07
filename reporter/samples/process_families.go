@@ -200,7 +200,7 @@ func (r *familyGrouping) groupResourceCPU(tree TraceEventsTree, resource Resourc
 		if !kind.IsCPUSampling() {
 			continue
 		}
-		r.moveCPUProfile(tree, resource, profiles.ResourceAttrs, kind, events)
+		r.moveCPUProfile(tree, resource, profiles.ResourceAttrs, profiles.EnvVars, kind, events)
 		if len(events) == 0 {
 			delete(profiles.Events, kind)
 		}
@@ -211,7 +211,7 @@ func (r *familyGrouping) groupResourceCPU(tree TraceEventsTree, resource Resourc
 }
 
 func (r *familyGrouping) moveCPUProfile(tree TraceEventsTree, resource ResourceKey, attrs attribute.Set,
-	kind *TypeMetadata, events SampleToEvents,
+	envVars map[libpf.String]libpf.String, kind *TypeMetadata, events SampleToEvents,
 ) {
 	name := explicitService(resource, attrs)
 	for key, trace := range events {
@@ -231,10 +231,15 @@ func (r *familyGrouping) moveCPUProfile(tree TraceEventsTree, resource ResourceK
 			dest.ExecutablePath = exe.value
 		}
 		out := tree[dest]
+		isRoot := key.FamilyFlags&FamilyFlagRoot != 0
 		// Copy non-empty root resource attributes without letting an empty row clobber them.
-		if key.FamilyFlags&FamilyFlagRoot != 0 && resource.ContainerID != libpf.NullString &&
+		if isRoot && resource.ContainerID != libpf.NullString &&
 			attrs.Len() > 0 && out.ResourceAttrs.Len() == 0 {
 			out.ResourceAttrs = attrs
+		}
+		// Preserve configured include_env_vars (e.g. DD_SERVICE/DD_ENV/DD_VERSION), preferring the root.
+		if len(envVars) > 0 && resource.ContainerID != libpf.NullString && (isRoot || len(out.EnvVars) == 0) {
+			out.EnvVars = envVars
 		}
 		key.ProcessFamily = libpf.ProcessFamily{}
 		key.ProcessCgroupID = 0

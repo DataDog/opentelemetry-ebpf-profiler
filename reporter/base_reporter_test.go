@@ -429,6 +429,7 @@ func TestProcessFamiliesGroupCPUAtFlush(t *testing.T) {
 			PID:       pid, TID: pid,
 			ExecutablePath: libpf.Intern("/test/work"), ProcessFamily: family, FamilyIsRoot: isRoot,
 			ProcessCgroupID: cgroup, ContainerID: libpf.Intern("container"), ContainerCgroupID: cgroup,
+			EnvVars:        map[libpf.String]libpf.String{libpf.Intern("DD_SERVICE"): libpf.Intern("test-app")},
 			APMServiceName: "test-app", ProfileType: profileTypeSampling,
 		}))
 	}
@@ -467,6 +468,9 @@ func TestProcessFamiliesGroupCPUAtFlush(t *testing.T) {
 			svc, ok := attrs.Get("service.name")
 			require.True(t, ok)
 			require.Equal(t, "test-app", svc.Str())
+			ddSvc, ok := attrs.Get("process.environment_variable.DD_SERVICE")
+			require.True(t, ok)
+			require.Equal(t, "test-app", ddSvc.Str())
 		} else {
 			require.True(t, hasPID)
 		}
