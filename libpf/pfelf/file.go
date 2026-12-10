@@ -29,11 +29,9 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -44,7 +42,6 @@ import (
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfbufio"
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfelf/internal/mmap"
 	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/libpf/readatbuf"
 	"go.opentelemetry.io/ebpf-profiler/remotememory"
@@ -55,8 +52,14 @@ const (
 	// parsed sections (e.g. notes and debug link)
 	maxBytesSmallSection = 4 * 1024
 
+	// maxBytesLargeSection is the maximum section size for large libpf
+	// parsed sections (e.g. section name string table)
+	maxBytesLargeSection = 16 * 1024 * 1024
+
 	// defaultPageSize and defaultCachePages configure the page cache
-	// wrapping raw sources (e.g. os.File): 16 pages of 4 kB.
+	// wrapping os.File readers: 16 pages of 4 KiB (64 KiB). Large
+	// sequential reads (> 6 KiB, e.g. pfbufio 64 KiB) automatically
+	// bypass this cache and read directly from the file.
 	defaultPageSize   = 4 * 1024
 	defaultCachePages = 16
 
@@ -99,14 +102,11 @@ var (
 
 // File represents an open ELF file
 type File struct {
-	// resources holds the reference-counted owned resources of this File.
-	// It is nil when the File borrows the reader from the caller and owns
-	// nothing itself.
-	resources *fileResources
+	// owned holds the resources released when the last reference is dropped.
+	owned *ownedResources
 
-	// elfReader is the ViewAtReader used for this File. Sources providing
-	// views are borrowed, and raw sources are wrapped in a page cache.
-	elfReader libpf.ViewAtReader
+	// elfReader is the ReadAt implementation used for this File
+	elfReader io.ReaderAt
 
 	// loadData is a slice of pointers to the PT_LOAD data segments of the ELF.
 	loadData []*Prog
@@ -200,16 +200,16 @@ type gnuHashHeader struct {
 type Prog struct {
 	elf.ProgHeader
 
-	// elfReader is the ViewAtReader used for this segment's data reads.
-	elfReader libpf.ViewAtReader
+	// elfReader is the same ReadAt as used for the File
+	elfReader io.ReaderAt
 }
 
 // Section represents a section header, and data associated with it
 type Section struct {
 	elf.SectionHeader
 
-	// elfReader is the ViewAtReader used for this section's data reads.
-	elfReader libpf.ViewAtReader
+	// elfReader is the same ReadAt as used for the File
+	elfReader io.ReaderAt
 }
 
 // Open opens the named file using os.Open and prepares it for use as an ELF binary.
@@ -221,87 +221,37 @@ func Open(name string) (*File, error) {
 	return newFile(f, f, 0, false)
 }
 
-// fileResources is a reference-counted holder for the owned resources of a
-// File. Take increments the reference count, and the returned Closer releases
-// it; the owned resources are released when the last reference is dropped.
-// This lets long-lived users (e.g. Gopclntab) keep the underlying reader
-// readable after the File itself has been closed.
-type fileResources struct {
-	// refCount is the number of references.
-	refCount atomic.Int32
-
-	// closer is the owned source of the reader, or nil.
+// ownedResources reference counts what a File owns, so that Take can keep
+// the reader usable after File.Close.
+type ownedResources struct {
+	refs   atomic.Int32
+	cache  *readatbuf.Reader
 	closer io.Closer
-
-	// cache is the page cache owned by the File, or nil.
-	cache *readatbuf.Reader
-
-	// mmap is the owned memory mapping, or nil.
-	mmap *mmap.ReaderAt
 }
 
-// newFileResources creates the reference-counted holder for the owned
-// resources, with the File's own reference taken. Returns nil when there
-// is nothing to own.
-func newFileResources(closer io.Closer, cache *readatbuf.Reader, mmap *mmap.ReaderAt) *fileResources {
-	if closer == nil && cache == nil && mmap == nil {
+// Close drops one reference, releasing the resources with the last one.
+func (o *ownedResources) Close() error {
+	if o.refs.Add(-1) != 0 {
 		return nil
 	}
-	res := &fileResources{closer: closer, cache: cache, mmap: mmap}
-	res.refCount.Store(1)
-	return res
+	if o.cache != nil {
+		o.cache.InvalidateCache()
+		o.cache = nil
+	}
+	if o.closer != nil {
+		c := o.closer
+		o.closer = nil
+		return c.Close()
+	}
+	return nil
 }
 
-// Take takes a reference on the owned resources, keeping them usable past
-// the File's Close. The returned Closer releases this reference.
-func (r *fileResources) Take() io.Closer {
-	r.refCount.Add(1)
-	return r
-}
-
-// Close drops a reference, and releases the owned resources when the last
-// reference is dropped.
-func (r *fileResources) Close() error {
-	if r.refCount.Add(-1) > 0 {
-		return nil
-	}
-	if r.cache != nil {
-		st := r.cache.Statistics()
-		log.Debugf("ELF cache statistics: hits %d, misses %d, evictions %d",
-			st.Hits, st.Misses, st.Evictions)
-		r.cache.InvalidateCache()
-		r.cache = nil
-	}
-	if r.mmap != nil {
-		// Ignore munmap errors: the mapping is also released by a finalizer.
-		_ = r.mmap.Close()
-		r.mmap = nil
-	}
-	if r.closer == nil {
-		return nil
-	}
-	c := r.closer
-	r.closer = nil
-	return c.Close()
-}
-
-// SetDontNeed sets the flag MADV_DONTNEED on the owned memory mapping.
-func (r *fileResources) SetDontNeed() {
-	if r.mmap == nil {
-		return
-	}
-	if err := r.mmap.SetMadvDontNeed(); err != nil {
-		log.Errorf("Failed to set MADV_DONTNEED: %v", err)
-	}
-}
-
-// Close closes the File. If the caller has taken references on the File via
-// Take, the owned resources are released only when the last reference has
-// been released.
+// Close closes the File. Resources referenced via Take stay open until
+// released.
 func (f *File) Close() (err error) {
-	if f.resources != nil {
-		err = f.resources.Close()
-		f.resources = nil
+	if f.owned != nil {
+		err = f.owned.Close()
+		f.owned = nil
 	}
 	return err
 }
@@ -376,18 +326,9 @@ func NewFileFromFS(f fs.File) (*File, error) {
 func newFile(r io.ReaderAt, closer io.Closer,
 	loadAddress uint64, hasMusl bool,
 ) (*File, error) {
-	// Normalize the source to a ViewAtReader. Sources that already provide
-	// views (modulestore chunk caches, out-of-tree mappings) are borrowed
-	// as-is. Raw sources are wrapped in a small page cache so that random
-	// access reads do not hit the kernel for every read. An os.File is also
-	// memory mapped, and the mapping serves only the Prog and Section reads.
 	var ownedCache *readatbuf.Reader
-	var ownedMmap *mmap.ReaderAt
-	var elfReader libpf.ViewAtReader
-
-	if view, ok := r.(libpf.ViewAtReader); ok {
-		elfReader = view
-	} else {
+	elfReader := r
+	if _, ok := r.(*os.File); ok {
 		cache, err := readatbuf.New(r, defaultPageSize, defaultCachePages)
 		if err != nil {
 			if closer != nil {
@@ -398,14 +339,17 @@ func newFile(r io.ReaderAt, closer io.Closer,
 		elfReader = cache
 		ownedCache = cache
 	}
-	if osFile, ok := r.(*os.File); ok {
-		ownedMmap, _ = mmap.OpenFile(osFile)
+
+	var owned *ownedResources
+	if closer != nil || ownedCache != nil {
+		owned = &ownedResources{cache: ownedCache, closer: closer}
+		owned.refs.Store(1)
 	}
 
 	f := &File{
-		InsideCore:    loadAddress != 0,
 		elfReader:     elfReader,
-		resources:     newFileResources(closer, ownedCache, ownedMmap),
+		InsideCore:    loadAddress != 0,
+		owned:         owned,
 		debuglinkPath: notYetProcessed,
 		notesError:    errNotProcessed,
 		golangVersion: strNotProcessed,
@@ -462,7 +406,7 @@ func newFile(r io.ReaderAt, closer io.Closer,
 			Memsz:  ph.Memsz,
 			Align:  ph.Align,
 		}
-		p.elfReader = f.getReader()
+		p.elfReader = f.elfReader
 
 		if p.Type == elf.PT_LOAD {
 			if p.Vaddr < virtualBase {
@@ -508,8 +452,7 @@ func newFile(r io.ReaderAt, closer io.Closer,
 		}
 		switch p.Type {
 		case elf.PT_DYNAMIC:
-			rdr := pfbufio.Reader{}
-			rdr.InitFromView(f.elfReader, int64(p.Off), int64(p.Filesz))
+			rdr := pfbufio.NewReader(r, int64(p.Off), int64(p.Filesz))
 
 			var dyn elf.Dyn64
 			var bias int64
@@ -568,8 +511,8 @@ func getString(section []byte, start int) (string, bool) {
 	return string(section[start : start+slen]), true
 }
 
-// NoOpCloser is a no-op io.Closer which is returned from Take() when
-// the File owns no resources that need explicit release.
+// NoOpCloser is a no-op io.Closer returned from Take() when the File owns
+// no resources or has already been closed.
 type NoOpCloser libpf.Void
 
 // Close implements io.Closer interface.
@@ -577,30 +520,19 @@ func (NoOpCloser) Close() error {
 	return nil
 }
 
-// Take takes a reference on the owned resources of this File, keeping the
-// underlying reader open and readable past the File's Close. This allows
-// callers to keep slices returned by Section.Data() and Prog.Data() after
-// File has been GCd. The returned Close() releases this reference.
+// Take takes a reference keeping the reader returned by Underlying open after
+// File.Close. The returned Close() releases the reference.
 func (f *File) Take() io.Closer {
-	if f.resources != nil {
-		return f.resources.Take()
+	if f.owned == nil {
+		return NoOpCloser{}
 	}
-	return NoOpCloser{}
+	f.owned.refs.Add(1)
+	return f.owned
 }
 
-// Underlying returns the underlying reader used for this File. It always
-// implements libpf.ViewAtReader: either a borrowed zero-copy capable source,
-// or the page cache wrapping a raw source.
-func (f *File) Underlying() libpf.ViewAtReader {
-	return f.elfReader
-}
-
-// getReader returns the view source for the Prog and Section data reads:
-// the memory mapping when available, else the File's reader.
-func (f *File) getReader() libpf.ViewAtReader {
-	if f.resources != nil && f.resources.mmap != nil {
-		return f.resources.mmap
-	}
+// Underlying returns the underlying io.ReaderAt interface to access the ELF
+// file directly.
+func (f *File) Underlying() io.ReaderAt {
 	return f.elfReader
 }
 
@@ -648,22 +580,23 @@ func (f *File) LoadSections() error {
 			Entsize:   sh.Entsize,
 			FileSize:  sh.Size,
 		}
-		s.elfReader = f.getReader()
+		s.elfReader = f.elfReader
 	}
 
 	// Load the section name string table
 	strsh := f.Sections[hdr.Shstrndx]
-	strshEnd := int64(strsh.Offset + strsh.FileSize)
+	strtab, err := strsh.Data(maxBytesLargeSection)
+	if err != nil {
+		return err
+	}
 	for i := range f.Sections {
 		sh := &f.Sections[i]
-		offset := int64(strsh.Offset) + int64(sections[i].Name)
-		// Empty section names are valid (e.g. the null section at index 0).
-		name, err := libpf.InternFromView(f.elfReader, offset, strshEnd)
-		if err != nil {
-			return fmt.Errorf("bad section name index (section %d, index %d/%d): %w",
-				i, sections[i].Name, strsh.FileSize, err)
+		var ok bool
+		sh.Name, ok = getString(strtab, int(sections[i].Name))
+		if !ok {
+			return fmt.Errorf("bad section name index (section %d, index %d/%d)",
+				i, sections[i].Name, len(strtab))
 		}
-		sh.Name = name.String()
 	}
 
 	return nil
@@ -708,24 +641,14 @@ func (f *File) ProgByVirtualAddress(addr uint64) *Prog {
 	return nil
 }
 
-// VirtualMemory returns a slice for the request data at a virtual address.
-// The slice may point to mmapped data or be a newly allocated slice.
-// The maxSize is the limit for allocating the memory from heap.
+// VirtualMemory returns a newly allocated copy of the data at a virtual
+// address. The maxSize is the limit for allocating the memory from heap.
 func (f *File) VirtualMemory(addr int64, sz, maxSize int) ([]byte, error) {
 	if sz == 0 {
 		return nil, nil
 	}
 	if ph := f.ProgByVirtualAddress(uint64(addr)); ph != nil {
 		offset := addr - int64(ph.Vaddr)
-		if offset+int64(sz) <= int64(ph.Filesz) {
-			// The view is stable, so it stays valid even if it outlives
-			// further reads on the File, mirroring the mmap semantics.
-			if s, ok := ph.elfReader.(libpf.StableViewer); ok {
-				if view := s.StableViewAt(int64(ph.Off)+offset, sz); view != nil {
-					return view, nil
-				}
-			}
-		}
 		if sz > maxSize {
 			return nil, fmt.Errorf("virtual memory area too large (%d) to copy", sz)
 		}
@@ -773,7 +696,7 @@ func (f *File) VisitNotes(visitor func(uint64, []byte) bool) error {
 			continue
 		}
 
-		rdr.InitFromView(f.elfReader, int64(notes.Off), int64(notes.Filesz))
+		rdr.Init(f.elfReader, int64(notes.Off), int64(notes.Filesz))
 		err := visitNotes(&rdr, visitor)
 		if errors.Is(err, ErrNoteNotFound) {
 			continue
@@ -815,7 +738,7 @@ func (f *File) VisitNoteSections(names []string, visitor func(uint64, []byte) bo
 		}
 		visited = true
 
-		rdr.InitFromView(f.elfReader, int64(section.Offset), int64(section.Size))
+		rdr.Init(f.elfReader, int64(section.Offset), int64(section.Size))
 		err := visitNotes(&rdr, visitor)
 		if errors.Is(err, ErrNoteNotFound) {
 			continue
@@ -997,11 +920,11 @@ func (f *File) visitRelocationsForSection(visitor func(ElfReloc, string, RelocTy
 		return false, errors.New("symbol section size isn't multiple of sym64 struct")
 	}
 
-	strtabSection := &f.Sections[symtabSection.Link]
-	strtabEnd := int64(strtabSection.Offset + strtabSection.FileSize)
+	strtab := &f.Sections[symtabSection.Link]
+	strtabStart := int64(strtab.Offset)
+	strtabEnd := int64(strtab.Offset + strtab.FileSize)
 
-	rdr := pfbufio.Reader{}
-	rdr.InitFromView(f.elfReader, int64(relaSection.Offset), int64(relaSection.Size))
+	rdr := pfbufio.NewReader(f.elfReader, int64(relaSection.Offset), int64(relaSection.Size))
 	defer rdr.Release()
 
 	rela := &elf.Rela64{}
@@ -1024,22 +947,15 @@ func (f *File) visitRelocationsForSection(visitor func(ElfReloc, string, RelocTy
 			return false, fmt.Errorf("failed to read relocation symbol: %w", err)
 		}
 
-		// Names are read from zero-copy views of the string table; the
-		// pinned stream window is not invalidated by these lookups.
-		// Unreadable names are skipped instead of aborting the walk.
-		symStr, err := libpf.StringFromView(f.elfReader,
-			int64(strtabSection.Offset)+int64(sym.Name), strtabEnd)
-		if errors.Is(err, libpf.ErrNoString) {
-			continue
+		symStr, ok := libpf.ReadCString(f.elfReader, strtabStart+int64(sym.Name), strtabEnd)
+		if !ok {
+			return false, errors.New("failed to get relocation name string")
 		}
-		if err != nil {
-			return false, fmt.Errorf("failed to read relocation symbol name: %w", err)
-		}
+
 		if !visitor(*rela, symStr, relType) {
 			return false, nil
 		}
 	}
-	runtime.KeepAlive(f)
 
 	return true, nil
 }
@@ -1052,8 +968,7 @@ func (f *File) GetDebugLink() (linkName string, crc int32, err error) {
 		return "", 0, ErrNoDebugLink
 	}
 
-	rdr := pfbufio.Reader{}
-	rdr.InitFromView(f.elfReader, int64(s.Offset), int64(s.Size))
+	rdr := pfbufio.NewReader(f.elfReader, int64(s.Offset), int64(s.Size))
 	defer rdr.Release()
 
 	d, err := rdr.ReadN(int(s.Size))
@@ -1156,13 +1071,6 @@ func (ph *Prog) ReadAt(p []byte, off int64) (n int, err error) {
 
 // Data loads the whole program header referenced data, and returns it as slice.
 func (ph *Prog) Data(maxSize uint) ([]byte, error) {
-	if s, ok := ph.elfReader.(libpf.StableViewer); ok && ph.Filesz <= uint64(math.MaxInt) {
-		if view := s.StableViewAt(int64(ph.Off), int(ph.Filesz)); view != nil {
-			return view, nil
-		}
-	}
-
-	// Fallback: copy the data from the source.
 	if ph.Filesz > uint64(maxSize) {
 		return nil, fmt.Errorf("segment size %d is too large", ph.Filesz)
 	}
@@ -1194,13 +1102,6 @@ func (sh *Section) Data(maxSize uint) ([]byte, error) {
 		return nil, errors.New("compressed sections not supported")
 	}
 
-	if s, ok := sh.elfReader.(libpf.StableViewer); ok && sh.FileSize <= uint64(math.MaxInt) {
-		if view := s.StableViewAt(int64(sh.Offset), int(sh.FileSize)); view != nil {
-			return view, nil
-		}
-	}
-
-	// Fallback: copy the data from the source.
 	if sh.FileSize > uint64(maxSize) {
 		return nil, fmt.Errorf("section size %d is too large", sh.FileSize)
 	}
@@ -1393,11 +1294,11 @@ func (f *File) visitSymbolTable(name string, visitor func(libpf.Symbol) bool) er
 		return fmt.Errorf("failed to read %v strtab: link %v out of range",
 			name, symTab.Link)
 	}
-	strtab := f.Sections[symTab.Link]
-	strtabEnd := int64(strtab.Offset + strtab.FileSize)
+	strTab := &f.Sections[symTab.Link]
+	strTabStart := int64(strTab.Offset)
+	strTabEnd := int64(strTab.Offset + strTab.FileSize)
 
-	rdr := pfbufio.Reader{}
-	rdr.InitFromView(f.elfReader, int64(symTab.Offset), int64(symTab.Size))
+	rdr := pfbufio.NewReader(f.elfReader, int64(symTab.Offset), int64(symTab.Size))
 	defer rdr.Release()
 
 	sym := &elf.Sym64{}
@@ -1408,28 +1309,18 @@ func (f *File) visitSymbolTable(name string, visitor func(libpf.Symbol) bool) er
 			}
 			break
 		}
-		// Names are read from zero-copy views of the string table; the
-		// pinned stream window is not invalidated by these lookups.
-		// Unreadable names are skipped instead of aborting the walk.
-		symName, err := libpf.StringFromView(f.elfReader,
-			int64(strtab.Offset)+int64(sym.Name), strtabEnd)
-		if errors.Is(err, libpf.ErrNoString) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("failed to read symbol name from %v: %w", name, err)
-		}
-		if !visitor(libpf.Symbol{
-			Name:    libpf.SymbolName(symName),
-			Address: libpf.SymbolValue(sym.Value),
-			Size:    sym.Size,
-			Info:    sym.Info,
-			Shndx:   sym.Shndx,
-		}) {
-			break
+		if symName, ok := libpf.ReadCString(f.elfReader, strTabStart+int64(sym.Name), strTabEnd); ok {
+			if !visitor(libpf.Symbol{
+				Name:    libpf.SymbolName(symName),
+				Address: libpf.SymbolValue(sym.Value),
+				Size:    sym.Size,
+				Info:    sym.Info,
+				Shndx:   sym.Shndx,
+			}) {
+				break
+			}
 		}
 	}
-	runtime.KeepAlive(f)
 	return nil
 }
 
@@ -1537,8 +1428,7 @@ func (f *File) parseGoBuildinfo() error {
 		return errNoGoBuildinfo
 	}
 
-	rdr := pfbufio.Reader{}
-	rdr.InitFromView(f.Underlying(), off, sz)
+	rdr := pfbufio.NewReader(f.Underlying(), off, sz)
 	defer rdr.Release()
 
 	for {
