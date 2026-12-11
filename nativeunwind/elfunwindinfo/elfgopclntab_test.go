@@ -282,7 +282,7 @@ func TestGetFuncOverflow(t *testing.T) {
 	for _, version := range []uint8{go1_16, go1_18, go1_20} {
 		t.Run(fmt.Sprintf("version%d", version), func(t *testing.T) {
 			g := &Gopclntab{
-				r:       libpf.NewBytesView(make([]byte, functabLen)),
+				r:       bytes.NewReader(make([]byte, functabLen)),
 				size:    functabLen,
 				version: version,
 				ptrSize: 8,
@@ -322,7 +322,7 @@ func TestGetFuncOverflow(t *testing.T) {
 // newTestPctab returns a Gopclntab holding only the given pctab.
 func newTestPctab(pctab []byte) *Gopclntab {
 	return &Gopclntab{
-		r:          libpf.NewBytesView(pctab),
+		r:          bytes.NewReader(pctab),
 		size:       uintptr(len(pctab)),
 		pclnOffset: uintptr(len(pctab)),
 		quantum:    1,

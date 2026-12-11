@@ -433,7 +433,7 @@ type Gopclntab struct {
 	dataRef io.Closer
 	// r holds the .gopclntab at [headerOffset, headerOffset+size). All other
 	// offsets are relative to headerOffset.
-	r            libpf.ViewAtReader
+	r            io.ReaderAt
 	headerOffset int64
 	size         uintptr
 
@@ -1190,7 +1190,7 @@ func parseArm64pclntabFunc(bb *sdtypes.BasicBlock, p *pcval, s strategy) error {
 	}
 }
 
-func resolveCUStrategies(r libpf.ViewAtReader, g *Gopclntab,
+func resolveCUStrategies(r io.ReaderAt, g *Gopclntab,
 	getSourceFileStrategy func(sourceFile string) strategy) (map[int]strategy, error) {
 	rdr := pfbufio.Reader{}
 	defer rdr.Release()
@@ -1227,7 +1227,7 @@ func resolveCUStrategies(r libpf.ViewAtReader, g *Gopclntab,
 	return cuStrategy, nil
 }
 
-func resolveFunctionUnwindInfo(r libpf.ViewAtReader, g *Gopclntab, arch elf.Machine, useFP bool) (map[int32]*sdtypes.UnwindInfo, error) {
+func resolveFunctionUnwindInfo(r io.ReaderAt, g *Gopclntab, arch elf.Machine, useFP bool) (map[int32]*sdtypes.UnwindInfo, error) {
 	rdr := pfbufio.Reader{}
 	defer rdr.Release()
 
