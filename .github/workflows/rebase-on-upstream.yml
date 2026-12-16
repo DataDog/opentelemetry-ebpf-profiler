@@ -14,10 +14,15 @@ jobs:
         run: |
           # Only allow this workflow to run from the dedicated rebase branch
           # so a manual dispatch cannot force-push `datadog` from an unrelated branch.
-          if [[ "${{ github.ref_name }}" != "rebase-on-upstream" ]]; then
-            echo "This workflow can only be dispatched from the 'rebase-on-upstream' branch (got '${{ github.ref_name }}')"
+          # The weekly Workflow Automation publishes the branch through Bits Code.
+          # Bits Code can add one prefix to the branch name, for example `dd/`.
+          # For this reason, this guard also accepts `<prefix>/rebase-on-upstream`.
+          if [[ ! "${REF_NAME}" =~ ^([A-Za-z0-9._-]+/)?rebase-on-upstream$ ]]; then
+            echo "Run this workflow only from the 'rebase-on-upstream' branch. Current branch: '${REF_NAME}'."
             exit 1
           fi
+        env:
+          REF_NAME: ${{ github.ref_name }}
 
       - name: Checkout repository
         uses: actions/checkout@v4
