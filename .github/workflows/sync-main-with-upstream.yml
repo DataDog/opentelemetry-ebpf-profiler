@@ -1,0 +1,56 @@
+name: Sync main with upstream
+
+# This workflow does a fast-forward of main to the main branch of
+# open-telemetry/opentelemetry-ebpf-profiler.
+# It runs each Tuesday at 06:00 UTC. Bits Code sessions cannot push to main.
+# This workflow does that push.
+#
+# Follow-up workflow: At 08:00 UTC, the Datadog Workflow Automation
+# "Weekly upstream rebase: opentelemetry-ebpf-profiler" starts. That automation
+# rebases datadog on main, resolves conflicts and opens the rebase-on-upstream
+# pull request. The automation is in the Datadog HQ org:
+# https://app.datadoghq.com/workflow/c4d51fa4-170b-4bca-ac7c-f12d11154cc6
+on:
+  schedule:
+    - cron: '0 6 * * 2' # Tuesday 06:00 UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-main-with-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # The deploy key does the push.
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+          # zizmor: ignore[artipacked] The deploy key is required by the push to main below.
+          persist-credentials: true
+
+      # Do not use `gh repo sync` with GITHUB_TOKEN. The repository rules cause an HTTP 422 error.
+      # Do a fast-forward merge only. Make sure that main contains only upstream commits.
+      - name: Fast-forward main to upstream/main
+        run: |
+          git remote add upstream https://github.com/open-telemetry/opentelemetry-ebpf-profiler.git
+          git fetch upstream main
+          before=$(git rev-parse HEAD)
+          git merge --ff-only upstream/main
+          after=$(git rev-parse HEAD)
+          if [[ "$before" == "$after" ]]; then
+            echo "main is already equal to upstream main ($after)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push origin main
+          {
+            echo "The workflow moved main from \`${before:0:12}\` to \`${after:0:12}\`."
+            echo "Number of new upstream commits: $(git rev-list --count "$before..$after")."
+          } >> "$GITHUB_STEP_SUMMARY"
