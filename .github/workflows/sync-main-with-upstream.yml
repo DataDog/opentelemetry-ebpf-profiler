@@ -2,17 +2,19 @@ name: Sync main with upstream
 
 # This workflow does a fast-forward of main to the main branch of
 # open-telemetry/opentelemetry-ebpf-profiler.
-# It runs each Tuesday at 06:00 UTC. Bits Code sessions cannot push to main.
-# This workflow does that push.
+# Bits Code sessions cannot push to main. For this reason, this workflow does the push.
 #
-# Follow-up workflow: At 08:00 UTC, the Datadog Workflow Automation
-# "Weekly upstream rebase: opentelemetry-ebpf-profiler" starts. That automation
-# rebases datadog on main, resolves conflicts and opens the rebase-on-upstream
-# pull request. The automation is in the Datadog HQ org:
+# This workflow has no schedule. Each Tuesday, the Datadog Workflow Automation
+# "Weekly upstream rebase: opentelemetry-ebpf-profiler" starts this workflow.
+# Then the automation waits until this workflow stops.
+# - If this workflow is successful, the automation starts a Bits Code session.
+#   The session rebases datadog on main and resolves the conflicts.
+#   Then the automation opens the rebase-on-upstream pull request.
+# - If this workflow fails, the automation sends a message to Slack.
+#   The automation does not start a rebase.
+# The automation is in the Datadog HQ org:
 # https://app.datadoghq.com/workflow/c4d51fa4-170b-4bca-ac7c-f12d11154cc6
 on:
-  schedule:
-    - cron: '0 6 * * 2' # Tuesday 06:00 UTC
   workflow_dispatch:
 
 permissions: {}
@@ -33,7 +35,7 @@ jobs:
           ref: main
           fetch-depth: 0
           ssh-key: ${{ secrets.DEPLOY_KEY }}
-          # zizmor: ignore[artipacked] The deploy key is required by the push to main below.
+          # zizmor: ignore[artipacked] The push to main below must use the deploy key.
           persist-credentials: true
 
       # Do not use `gh repo sync` with GITHUB_TOKEN. The repository rules cause an HTTP 422 error.
