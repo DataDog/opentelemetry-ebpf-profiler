@@ -9,6 +9,8 @@ jobs:
     permissions:
       pull-requests: write
       contents: write # need this permission to delete update branch
+    env:
+      REF_NAME: ${{ github.ref_name }}
     steps:
       - name: Guard against running from an unexpected branch
         run: |
@@ -21,8 +23,6 @@ jobs:
             echo "Run this workflow only from the 'rebase-on-upstream' branch. Current branch: '${REF_NAME}'."
             exit 1
           fi
-        env:
-          REF_NAME: ${{ github.ref_name }}
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,16 +38,16 @@ jobs:
       - name: Check PR
         id: check_pr
         run: |
-          # Check that ${{ github.ref_name }} has main as ancestor (ie. fast forward merge is possible)
-          if ! git merge-base --is-ancestor origin/main ${{ github.ref_name }}; then
-            echo "${{ github.ref_name }} does not have main as ancestor"
+          # Check that $REF_NAME has main as ancestor (ie. fast forward merge is possible)
+          if ! git merge-base --is-ancestor origin/main "$REF_NAME"; then
+            echo "$REF_NAME does not have main as ancestor"
             exit 1
           fi
 
-          gh pr list --state open --head ${{ github.ref_name }} --base main --json number,reviewDecision,state,isDraft,mergeable,statusCheckRollup > pr.json
-          # Check that there is a single PR with main as base branch and ${{ github.ref_name }} as head branch
+          gh pr list --state open --head "$REF_NAME" --base main --json number,reviewDecision,state,isDraft,mergeable,statusCheckRollup > pr.json
+          # Check that there is a single PR with main as base branch and $REF_NAME as head branch
           if [[ "$(jq length pr.json)" -eq 0 ]]; then
-            echo "No PR with main as base branch and ${{ github.ref_name }} as head branch"
+            echo "No PR with main as base branch and $REF_NAME as head branch"
             exit 1
           fi
           # No need to check that PR count is greater than 1, because github prevents creating multiple PRs with the same head and base branches
@@ -95,7 +95,7 @@ jobs:
       - name: Rewrite datadog branch
         run: |
           git checkout datadog
-          git reset --hard ${{ github.ref_name }}
+          git reset --hard "$REF_NAME"
           git push -f
 
       - name: Close PR and delete update branch
