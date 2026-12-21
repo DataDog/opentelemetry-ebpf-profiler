@@ -17,9 +17,9 @@ jobs:
           # Only allow this workflow to run from the dedicated rebase branch
           # so a manual dispatch cannot force-push `datadog` from an unrelated branch.
           # The weekly Workflow Automation publishes the branch through Bits Code.
-          # Bits Code can add one prefix to the branch name, for example `dd/`.
-          # For this reason, this guard also accepts `<prefix>/rebase-on-upstream`.
-          if [[ ! "${REF_NAME}" =~ ^([A-Za-z0-9._-]+/)?rebase-on-upstream$ ]]; then
+          # Bits Code adds the `dd/` prefix to the branch name.
+          # For this reason, this guard also accepts `dd/rebase-on-upstream`.
+          if [[ ! "${REF_NAME}" =~ ^(dd/)?rebase-on-upstream$ ]]; then
             echo "Run this workflow only from the 'rebase-on-upstream' branch. Current branch: '${REF_NAME}'."
             exit 1
           fi
