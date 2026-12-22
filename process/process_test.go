@@ -310,3 +310,28 @@ func TestCalculateMappingFileIDNotExist(t *testing.T) {
 	})
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestGetMappingFileLastModified(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(dir+"/map_files", 0o700))
+
+	target := dir + "/libfoo.so"
+	require.NoError(t, os.WriteFile(target, []byte("elf"), 0o600))
+	require.NoError(t, os.Symlink(target, dir+"/map_files/10000-52000"))
+
+	var want unix.Stat_t
+	require.NoError(t, unix.Stat(target, &want))
+
+	pid := libpf.PID(os.Getpid())
+	sp := New(pid, pid).(*systemProcess)
+	sp.procBase = dir + "/"
+
+	m := &RawMapping{Vaddr: 0x10000, Length: 0x42000, Inode: want.Ino, Path: "/libfoo.so"}
+	assert.Equal(t, want.Mtim.Nano(), sp.GetMappingFileLastModified(m))
+
+	// Anonymous mapping (Inode == 0) returns 0 without syscall.
+	assert.Equal(t, int64(0), sp.GetMappingFileLastModified(&RawMapping{Vaddr: 0x10000, Length: 0x1000}))
+
+	// Missing map_files entry returns 0.
+	assert.Equal(t, int64(0), sp.GetMappingFileLastModified(&RawMapping{Vaddr: 0x90000, Length: 0x1000, Inode: 1, Path: "/missing"}))
+}
