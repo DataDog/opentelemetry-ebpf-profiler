@@ -363,7 +363,6 @@ var MetricsTranslation = []metrics.MetricID{
 	C.metricID_UnwindLuaJITAttempts:                       metrics.IDUnwindLuaJITAttempts,
 	C.metricID_UnwindLuaJITErrNoProcInfo:                  metrics.IDUnwindLuaJITErrNoProcInfo,
 	C.metricID_SamplesSkippedProcessTooNew:                metrics.IDSamplesSkippedProcessTooNew,
-	C.metricID_NumSyncsFromPrctl:                          metrics.IDNumSyncsFromPrctl,
 	C.metricID_NumPriorityEventDeferred:                   metrics.IDNumPriorityEventDeferred,
 	C.metricID_UnwindGoAsmcgocallAttempts:                 metrics.IDUnwindGoAsmcgocallAttempts,
 	C.metricID_UnwindGoAsmcgocallSuccess:                  metrics.IDUnwindGoAsmcgocallSuccess,
@@ -375,4 +374,6 @@ var MetricsTranslation = []metrics.MetricID{
 	C.metricID_NestedEventDrop:                            metrics.IDNestedEventDrop,
 	C.metricID_UnwindThreadContextNodeErrRead:             metrics.IDUnwindThreadContextNodeErrRead,
 	C.metricID_UnwindThreadContextNodeErrInvalid:          metrics.IDUnwindThreadContextNodeErrInvalid,
+	C.metricID_NumOtelCtxEvents:                           metrics.IDNumOtelCtxEvents,
+	C.metricID_OtelCtxEventsErr:                           metrics.IDOtelCtxEventsErr,
 }

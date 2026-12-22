@@ -659,9 +659,6 @@ const (
 	// Number of samples skipped because the process is too new
 	IDSamplesSkippedProcessTooNew = 300
 
-	// Number of PID resynchronizations triggered by the prctl monitor
-	IDNumSyncsFromPrctl = 301
-
 	// Number of priority PID events deferred (recorded but not signalled) due to rate limiting
 	IDNumPriorityEventDeferred = 302
 
@@ -716,6 +713,12 @@ const (
 	// Number of thread context attaches replacing the export of another ELF file in the same process, whether or not of the same name
 	IDThreadContextExportConflict = 321
 
+	// Number of OTEL_CTX header addresses recorded by the prctl monitor
+	IDNumOtelCtxEvents = 322
+
+	// Number of times we failed to update otel_ctx_events
+	IDOtelCtxEventsErr = 323
+
 	// max number of ID values, keep this as *last entry*
-	IDMax = 322
+	IDMax = 324
 )

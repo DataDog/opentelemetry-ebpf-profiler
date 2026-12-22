@@ -332,7 +332,7 @@ enum {
   // number of samples skipped because the process is too new
   metricID_SamplesSkippedProcessTooNew,
 
-  // number of PID resynchronizations triggered by the prctl monitor
+  // number of PID resynchronizations triggered by the prctl monitor (deprecated)
   metricID_NumSyncsFromPrctl,
 
   // number of priority PID events deferred (recorded but not signalled) due to rate limiting
@@ -368,6 +368,12 @@ enum {
 
   // number of Node.js thread context walks stopped at an inconsistent V8 object
   metricID_UnwindThreadContextNodeErrInvalid,
+
+  // number of OTEL_CTX header addresses recorded by the prctl monitor
+  metricID_NumOtelCtxEvents,
+
+  // number of times we failed to update otel_ctx_events
+  metricID_OtelCtxEventsErr,
 
   //
   // Metric IDs above are for counters (cumulative values)

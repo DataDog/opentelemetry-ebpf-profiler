@@ -1,0 +1,105 @@
+name: Rebase on upstream
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      contents: write # need this permission to delete update branch
+    env:
+      REF_NAME: ${{ github.ref_name }}
+    steps:
+      - name: Guard against running from an unexpected branch
+        run: |
+          # Only allow this workflow to run from the dedicated rebase branch
+          # so a manual dispatch cannot force-push `datadog` from an unrelated branch.
+          # The weekly Workflow Automation publishes the branch through Bits Code.
+          # Bits Code adds the `dd/` prefix to the branch name.
+          # For this reason, this guard also accepts `dd/rebase-on-upstream`.
+          if [[ ! "${REF_NAME}" =~ ^(dd/)?rebase-on-upstream$ ]]; then
+            echo "Run this workflow only from the 'rebase-on-upstream' branch. Current branch: '${REF_NAME}'."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ssh-key: ${{ secrets.DEPLOY_KEY }}
+
+      - name: Set up Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Check PR
+        id: check_pr
+        run: |
+          # Check that $REF_NAME has main as ancestor (ie. fast forward merge is possible)
+          if ! git merge-base --is-ancestor origin/main "$REF_NAME"; then
+            echo "$REF_NAME does not have main as ancestor"
+            exit 1
+          fi
+
+          gh pr list --state open --head "$REF_NAME" --base main --json number,reviewDecision,state,isDraft,mergeable,statusCheckRollup > pr.json
+          # Check that there is a single PR with main as base branch and $REF_NAME as head branch
+          if [[ "$(jq length pr.json)" -eq 0 ]]; then
+            echo "No PR with main as base branch and $REF_NAME as head branch"
+            exit 1
+          fi
+          # No need to check that PR count is greater than 1, because github prevents creating multiple PRs with the same head and base branches
+
+          # Check that PR is not draft
+          if [[ "$(jq '.[0] | .isDraft' pr.json)" == "true" ]]; then
+            echo "PR is a draft"
+            exit 1
+          fi
+
+          # Check that PR is mergeable (gh returns the enum MERGEABLE/CONFLICTING/UNKNOWN)
+          if [[ "$(jq -r '.[0] | .mergeable' pr.json)" != "MERGEABLE" ]]; then
+            echo "PR is not mergeable"
+            exit 1
+          fi
+
+          # Check that PR is approved
+          if [[ "$(jq -r '.[0] | .reviewDecision' pr.json)" != "APPROVED" ]]; then
+            echo "PR is not approved"
+            exit 1
+          fi
+
+          # Check that PR build is successful, sdm policy check is a bit different from the others
+          unsuccessful_check_count=$(jq '[.[0] | .statusCheckRollup | .[] | select(.workflowName != null and (.status != "COMPLETED" or (.conclusion != "SUCCESS" and .conclusion != "SKIPPED")) or (.context != null and .state != "SUCCESS"))] | length' pr.json)
+          if [[ "$unsuccessful_check_count" -gt 0 ]]; then
+            echo "PR build is not successful"
+            exit 1
+          fi
+
+          echo "pr_number=$(jq '.[0] | .number' pr.json)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag old datadog HEAD
+        run: |
+          old_sha=$(git rev-parse origin/datadog)
+          if git tag --points-at "$old_sha" | grep -q .; then
+            echo "Tag already exists for $old_sha, skipping"
+          else
+            tag_name="refs-${old_sha:0:12}"
+            git tag -a "$tag_name" "$old_sha" -m "Preserve old datadog HEAD before rebase"
+            git push origin "$tag_name"
+          fi
+
+      - name: Rewrite datadog branch
+        run: |
+          git checkout datadog
+          git reset --hard "$REF_NAME"
+          git push -f
+
+      - name: Close PR and delete update branch
+        run: |
+          gh pr close -d ${{ steps.check_pr.outputs.pr_number }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
