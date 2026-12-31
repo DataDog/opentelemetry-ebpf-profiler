@@ -136,7 +136,7 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 		FunctionName:    libpf.Intern("cached"),
 	})
 	k := kernelFrameCacheKey(address, kallsyms.Generation(0))
-	frameCache.AddSingle(&k, cachedFrame)
+	frameCache.Add(&k, libpf.Frames{cachedFrame})
 
 	capture := &traceCapture{}
 	pm := &ProcessManager{
@@ -174,7 +174,7 @@ func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
 		FunctionName:    libpf.Intern("cached"),
 	})
 	k := kernelFrameCacheKey(address, staleGeneration)
-	frameCache.AddSingle(&k, cachedFrame)
+	frameCache.Add(&k, libpf.Frames{cachedFrame})
 
 	capture := &traceCapture{}
 	pm := &ProcessManager{

@@ -24,30 +24,22 @@ const (
 	rrpvVictim uint8 = 3
 )
 
-type frameCacheEntryKind uint8
-
-const (
-	frameEntryEmpty frameCacheEntryKind = iota
-	frameEntrySingle
-	frameEntryZero
-	frameEntryMulti
-)
+var zeroFrame unique.Handle[libpf.Frame]
 
 type frameCacheEntry struct {
 	key   frameCacheKey
-	frame unique.Handle[libpf.Frame] // inline 1-frame value (zero heap allocation)
+	frame unique.Handle[libpf.Frame] // non-zero for inline 1-frame entries
 }
 
 // frameCacheSet is an 8-way set-associative cache set using Static Re-Reference
 // Interval Prediction (SRRIP) and 8-bit hash tags.
 //
-// Storing the 8 tags, SRRIP counters, and entry kinds together at the front of
-// the set keeps miss rejections to a single cache line and hot hits to two
-// adjacent cache lines with zero writes when already at rrpvHot.
+// Storing the 8 tags and SRRIP counters together at the front of the set keeps
+// miss rejections to a single cache line and hot hits to two adjacent cache
+// lines with zero writes when already at rrpvHot.
 type frameCacheSet struct {
-	tags    [frameCacheWays]uint8               // 0 marks an empty slot
-	rrpv    [frameCacheWays]uint8               // 0..3 SRRIP counter per way
-	kind    [frameCacheWays]frameCacheEntryKind // empty / single / zero / multi
+	tags    [frameCacheWays]uint8 // 0 marks an empty slot
+	rrpv    [frameCacheWays]uint8 // 0..3 SRRIP counter per way
 	entries [frameCacheWays]frameCacheEntry
 }
 
@@ -64,8 +56,6 @@ type frameCacheSet struct {
 type frameCache struct {
 	sets       []frameCacheSet
 	multi      map[uint32]libpf.Frames
-	mask       uint32 // non-zero when len(sets) is a power of 2
-	numSets    uint32
 	activeWays int // 8 for capacity >= 8; capacity for capacity < 8
 	count      int
 }
@@ -75,25 +65,11 @@ func newFrameCache(capacity uint32) (*frameCache, error) {
 	if capacity == 0 {
 		return nil, errors.New("capacity must be positive")
 	}
-
-	var numSets uint32
-	activeWays := frameCacheWays
-	if capacity < frameCacheWays {
-		numSets = 1
-		activeWays = int(capacity)
-	} else {
-		numSets = capacity / frameCacheWays
-	}
-
-	c := &frameCache{
+	numSets := max(capacity/frameCacheWays, 1)
+	return &frameCache{
 		sets:       make([]frameCacheSet, numSets),
-		numSets:    numSets,
-		activeWays: activeWays,
-	}
-	if bits.OnesCount32(numSets) == 1 {
-		c.mask = numSets - 1
-	}
-	return c, nil
+		activeWays: min(int(capacity), frameCacheWays),
+	}, nil
 }
 
 // hashFrameCacheKey64 computes an inline 64-bit hash of k with full avalanche
@@ -127,10 +103,7 @@ func frameCacheTag(h uint64) uint8 {
 }
 
 func (c *frameCache) setIndex(h uint64) uint32 {
-	if c.mask != 0 {
-		return uint32(h) & c.mask
-	}
-	return uint32((uint64(uint32(h)) * uint64(c.numSets)) >> 32)
+	return uint32((uint64(uint32(h)) * uint64(len(c.sets))) >> 32)
 }
 
 func slotID(setIdx uint32, way int) uint32 {
@@ -150,11 +123,10 @@ func (c *frameCache) AppendTo(key *frameCacheKey, dst *libpf.Frames) bool {
 			if s.rrpv[i] != rrpvHot {
 				s.rrpv[i] = rrpvHot
 			}
-			switch s.kind[i] {
-			case frameEntrySingle:
-				*dst = append(*dst, s.entries[i].frame)
-			case frameEntryMulti:
-				*dst = append(*dst, c.multi[slotID(sIdx, i)]...)
+			if f := s.entries[i].frame; f != zeroFrame {
+				*dst = append(*dst, f)
+			} else if multi := c.multi[slotID(sIdx, i)]; len(multi) > 0 {
+				*dst = append(*dst, multi...)
 			}
 			return true
 		}
@@ -162,41 +134,10 @@ func (c *frameCache) AppendTo(key *frameCacheKey, dst *libpf.Frames) bool {
 	return false
 }
 
-// Get looks up key and returns a newly appended copy of its cached frames.
-// Hot callers should prefer AppendTo to avoid allocating a slice for 1-frame hits.
-func (c *frameCache) Get(key frameCacheKey) (libpf.Frames, bool) {
-	var out libpf.Frames
-	if !c.AppendTo(&key, &out) {
-		return nil, false
-	}
-	return out, true
-}
-
 // Add inserts or updates key with frames. Single-frame and empty values are
-// stored inline with zero allocations; multi-frame slices are cloned internally.
+// stored inline with zero heap allocations; multi-frame slices are cloned
+// internally.
 func (c *frameCache) Add(key *frameCacheKey, frames libpf.Frames) {
-	switch len(frames) {
-	case 0:
-		c.insert(key, unique.Handle[libpf.Frame]{}, nil, true)
-	case 1:
-		c.insert(key, frames[0], nil, false)
-	default:
-		c.insert(key, unique.Handle[libpf.Frame]{}, frames, false)
-	}
-}
-
-// AddSingle inserts or updates key with a single interned frame without
-// constructing a slice.
-func (c *frameCache) AddSingle(key *frameCacheKey, frame unique.Handle[libpf.Frame]) {
-	c.insert(key, frame, nil, false)
-}
-
-func (c *frameCache) insert(
-	key *frameCacheKey,
-	single unique.Handle[libpf.Frame],
-	multi libpf.Frames,
-	isZero bool,
-) {
 	h := hashFrameCacheKey64(key)
 	sIdx := c.setIndex(h)
 	s := &c.sets[sIdx]
@@ -205,22 +146,23 @@ func (c *frameCache) insert(
 	// Update existing entry in place.
 	for i := range c.activeWays {
 		if s.tags[i] == tag && s.entries[i].key == *key {
-			c.writeWay(s, sIdx, i, tag, key, single, multi, isZero, false, true)
+			c.writeWay(s, sIdx, i, tag, key, frames, rrpvHot)
 			return
 		}
 	}
 
 	// Prefer the first empty active slot.
 	for i := range c.activeWays {
-		if s.kind[i] == frameEntryEmpty {
-			c.writeWay(s, sIdx, i, tag, key, single, multi, isZero, true, false)
+		if s.tags[i] == 0 {
+			c.count++
+			c.writeWay(s, sIdx, i, tag, key, frames, rrpvInsert)
 			return
 		}
 	}
 
 	// Set is full: evict an active way using SRRIP.
 	victim := c.selectVictim(s)
-	c.writeWay(s, sIdx, victim, tag, key, single, multi, isZero, false, false)
+	c.writeWay(s, sIdx, victim, tag, key, frames, rrpvInsert)
 }
 
 func (c *frameCache) selectVictim(s *frameCacheSet) int {
@@ -242,41 +184,29 @@ func (c *frameCache) writeWay(
 	way int,
 	tag uint8,
 	key *frameCacheKey,
-	single unique.Handle[libpf.Frame],
-	multi libpf.Frames,
-	isZero, isNew, isUpdate bool,
+	frames libpf.Frames,
+	rrpv uint8,
 ) {
 	slot := slotID(sIdx, way)
-	if s.kind[way] == frameEntryMulti {
+	if s.tags[way] != 0 && s.entries[way].frame == zeroFrame {
 		delete(c.multi, slot)
-	}
-	if isNew {
-		c.count++
 	}
 
 	s.tags[way] = tag
+	s.rrpv[way] = rrpv
 	s.entries[way].key = *key
 
-	switch {
-	case len(multi) > 1:
-		s.entries[way].frame = unique.Handle[libpf.Frame]{}
-		s.kind[way] = frameEntryMulti
+	if len(frames) == 1 && frames[0] != zeroFrame {
+		s.entries[way].frame = frames[0]
+		return
+	}
+
+	s.entries[way].frame = zeroFrame
+	if len(frames) > 0 {
 		if c.multi == nil {
 			c.multi = make(map[uint32]libpf.Frames)
 		}
-		c.multi[slot] = slices.Clone(multi)
-	case isZero:
-		s.entries[way].frame = unique.Handle[libpf.Frame]{}
-		s.kind[way] = frameEntryZero
-	default:
-		s.entries[way].frame = single
-		s.kind[way] = frameEntrySingle
-	}
-
-	if isUpdate {
-		s.rrpv[way] = rrpvHot
-	} else {
-		s.rrpv[way] = rrpvInsert
+		c.multi[slot] = slices.Clone(frames)
 	}
 }
 

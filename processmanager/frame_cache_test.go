@@ -4,23 +4,22 @@
 package processmanager
 
 import (
-	"math/rand/v2"
-	"runtime"
 	"slices"
 	"testing"
 	"unique"
 
-	lru "github.com/elastic/go-freelru"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/zeebo/xxh3"
 
 	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 )
 
-func baselineXXH3Hash(fk frameCacheKey) uint32 {
-	return uint32(xxh3.Hash(pfunsafe.FromPointer(&fk)))
+func testCacheGet(c *frameCache, key frameCacheKey) (libpf.Frames, bool) {
+	var out libpf.Frames
+	if !c.AppendTo(&key, &out) {
+		return nil, false
+	}
+	return out, true
 }
 
 func makeTestFrameKey(i uint32) frameCacheKey {
@@ -143,7 +142,7 @@ func TestFrameCacheCapacitiesAndBounds(t *testing.T) {
 		lastIdx := capSize*4 - 1
 		lastKey := makeTestFrameKey(lastIdx)
 		want := makeTestFrames(lastIdx, 1+int(lastIdx%3))
-		got, ok := c.Get(lastKey)
+		got, ok := testCacheGet(c, lastKey)
 		require.True(t, ok, "cap=%d", capSize)
 		assert.Equal(t, want, got, "cap=%d", capSize)
 	}
@@ -156,42 +155,41 @@ func TestFrameCacheValueKindsAndTransitions(t *testing.T) {
 	k0 := makeTestFrameKey(1)
 	k1 := makeTestFrameKey(2)
 	kMulti := makeTestFrameKey(3)
-	kSingle := makeTestFrameKey(4)
+	kZeroHandle := makeTestFrameKey(4)
 
 	f1 := makeTestFrames(10, 1)
 	f3 := makeTestFrames(20, 3)
 	f5 := makeTestFrames(30, 5)
-	fSingle := makeTestFrames(40, 1)[0]
 
 	c.Add(&k0, nil)
 	c.Add(&k1, f1)
 	c.Add(&kMulti, f3)
-	c.AddSingle(&kSingle, fSingle)
+	c.Add(&kZeroHandle, libpf.Frames{zeroFrame})
 	assert.Equal(t, 4, c.Len())
-	assert.Len(t, c.multi, 1)
+	assert.Len(t, c.multi, 2)
 
-	got0, ok := c.Get(k0)
+	got0, ok := testCacheGet(c, k0)
 	require.True(t, ok)
 	assert.Empty(t, got0)
 
-	got1, ok := c.Get(k1)
+	got1, ok := testCacheGet(c, k1)
 	require.True(t, ok)
 	assert.Equal(t, f1, got1)
 
-	gotMulti, ok := c.Get(kMulti)
+	gotMulti, ok := testCacheGet(c, kMulti)
 	require.True(t, ok)
 	assert.Equal(t, f3, gotMulti)
 
-	gotSingle, ok := c.Get(kSingle)
+	gotZeroHandle, ok := testCacheGet(c, kZeroHandle)
 	require.True(t, ok)
-	assert.Equal(t, libpf.Frames{fSingle}, gotSingle)
+	assert.Equal(t, libpf.Frames{zeroFrame}, gotZeroHandle)
 
 	// Mutating caller slice must not affect cached multi-frame slice.
 	f3Mut := slices.Clone(f3)
 	kClone := makeTestFrameKey(5)
 	c.Add(&kClone, f3Mut)
-	f3Mut[0] = fSingle
-	gotClone, ok := c.Get(kClone)
+	f3Mut[0] = f1[0]
+	gotClone, ok := testCacheGet(c, kClone)
 	require.True(t, ok)
 	assert.Equal(t, f3, gotClone)
 
@@ -199,28 +197,28 @@ func TestFrameCacheValueKindsAndTransitions(t *testing.T) {
 	prevLen := c.Len()
 	c.Add(&kMulti, f1)
 	assert.Equal(t, prevLen, c.Len())
-	assert.Len(t, c.multi, 1)
-	gotMulti, ok = c.Get(kMulti)
+	assert.Len(t, c.multi, 2)
+	gotMulti, ok = testCacheGet(c, kMulti)
 	require.True(t, ok)
 	assert.Equal(t, f1, gotMulti)
 
 	// Transition 1-frame -> multi -> 0-frame.
 	c.Add(&kMulti, f5)
-	assert.Len(t, c.multi, 2)
-	gotMulti, ok = c.Get(kMulti)
+	assert.Len(t, c.multi, 3)
+	gotMulti, ok = testCacheGet(c, kMulti)
 	require.True(t, ok)
 	assert.Equal(t, f5, gotMulti)
 
 	c.Add(&kMulti, libpf.Frames{})
-	assert.Len(t, c.multi, 1)
-	gotMulti, ok = c.Get(kMulti)
+	assert.Len(t, c.multi, 2)
+	gotMulti, ok = testCacheGet(c, kMulti)
 	require.True(t, ok)
 	assert.Empty(t, gotMulti)
 
 	// AppendTo preserves existing prefix.
-	dst := libpf.Frames{fSingle}
+	dst := libpf.Frames{f1[0]}
 	require.True(t, c.AppendTo(&kClone, &dst))
-	assert.Equal(t, append(libpf.Frames{fSingle}, f3...), dst)
+	assert.Equal(t, append(libpf.Frames{f1[0]}, f3...), dst)
 
 	// Miss leaves dst unmodified.
 	kMiss := makeTestFrameKey(99999)
@@ -263,15 +261,15 @@ func TestFrameCachePIDIsolationAndTagCollisions(t *testing.T) {
 	c.Add(&otherPID, fOther)
 	c.Add(&zeroPID, fZero)
 
-	got, ok := c.Get(base)
+	got, ok := testCacheGet(c, base)
 	require.True(t, ok)
 	assert.Equal(t, fBase, got)
 
-	got, ok = c.Get(otherPID)
+	got, ok = testCacheGet(c, otherPID)
 	require.True(t, ok)
 	assert.Equal(t, fOther, got)
 
-	got, ok = c.Get(zeroPID)
+	got, ok = testCacheGet(c, zeroPID)
 	require.True(t, ok)
 	assert.Equal(t, fZero, got)
 
@@ -295,10 +293,10 @@ func TestFrameCachePIDIsolationAndTagCollisions(t *testing.T) {
 	c2.Add(&kA, fA)
 	c2.Add(&kB, fB)
 
-	gotA, ok := c2.Get(kA)
+	gotA, ok := testCacheGet(c2, kA)
 	require.True(t, ok)
 	assert.Equal(t, fA, gotA)
-	gotB, ok := c2.Get(kB)
+	gotB, ok := testCacheGet(c2, kB)
 	require.True(t, ok)
 	assert.Equal(t, fB, gotB)
 }
@@ -356,8 +354,8 @@ func TestFrameCacheZeroAllocsSingleFrame(t *testing.T) {
 	}), "1-frame Add must not allocate")
 
 	assert.Zero(t, testing.AllocsPerRun(1000, func() {
-		c.AddSingle(&k, f[0])
-	}), "AddSingle must not allocate")
+		c.Add(&k, libpf.Frames{f[0]})
+	}), "1-frame literal Add must not allocate")
 
 	assert.Zero(t, testing.AllocsPerRun(1000, func() {
 		dst = dst[:0]
@@ -369,211 +367,4 @@ func TestFrameCacheZeroAllocsSingleFrame(t *testing.T) {
 		dst = dst[:0]
 		c.AppendTo(&kMiss, &dst)
 	}), "AppendTo miss must not allocate")
-}
-
-func benchGenKeysAndFrames(n int) ([]frameCacheKey, []libpf.Frames) {
-	keys := make([]frameCacheKey, n)
-	vals := make([]libpf.Frames, n)
-	for i := range n {
-		keys[i] = makeTestFrameKey(uint32(i))
-		count := 1
-		if i%20 == 0 {
-			count = 2 + (i/20)%4
-		}
-		vals[i] = makeTestFrames(uint32(i), count)
-	}
-	return keys, vals
-}
-
-func benchGenTrace(nKeys, traceLen int, mode string, seed uint64) []uint32 {
-	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
-	tr := make([]uint32, traceLen)
-	switch mode {
-	case "zipf90":
-		z := rand.NewZipf(rng, 1.18, 1.0, uint64(nKeys-1))
-		for i := range traceLen {
-			tr[i] = uint32(z.Uint64())
-		}
-	case "zipf80":
-		z := rand.NewZipf(rng, 1.01, 1.0, uint64(nKeys-1))
-		for i := range traceLen {
-			tr[i] = uint32(z.Uint64())
-		}
-	default:
-		for i := range traceLen {
-			tr[i] = uint32(rng.IntN(nKeys))
-		}
-	}
-	return tr
-}
-
-func BenchmarkFrameCache(b *testing.B) {
-	keys, vals := benchGenKeysAndFrames(262144)
-
-	const traceSize = 1 << 20
-	const traceMask = traceSize - 1
-
-	scenarios := []struct {
-		name  string
-		cap   uint32
-		nKeys int
-		mode  string
-	}{
-		{"cap16k_ws16k_uniform", 16384, 16384, "uniform"},
-		{"cap16k_ws64k_zipf90", 16384, 65536, "zipf90"},
-		{"cap16k_ws64k_zipf80", 16384, 65536, "zipf80"},
-		{"cap64k_ws64k_uniform", 65536, 65536, "uniform"},
-		{"cap64k_ws128k_zipf90", 65536, 131072, "zipf90"},
-		{"cap64k_ws256k_zipf80", 65536, 262144, "zipf80"},
-	}
-
-	for _, sc := range scenarios {
-		trace := benchGenTrace(sc.nKeys, traceSize, sc.mode, 42)
-		b.Run(sc.name, func(b *testing.B) {
-			b.Run("freelru", func(b *testing.B) {
-				c, err := lru.New[frameCacheKey, libpf.Frames](sc.cap, baselineXXH3Hash)
-				require.NoError(b, err)
-				dst := make(libpf.Frames, 0, 16)
-				for i := range traceSize / 2 {
-					idx := trace[i]
-					if cached, ok := c.Get(keys[idx]); ok {
-						dst = append(dst[:0], cached...)
-					} else {
-						c.Add(keys[idx], slices.Clone(vals[idx]))
-					}
-				}
-				var hits, ops uint64
-				runtime.GC()
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := range b.N {
-					idx := trace[(traceSize/2+i)&traceMask]
-					if cached, ok := c.Get(keys[idx]); ok {
-						dst = append(dst[:0], cached...)
-						hits++
-					} else {
-						c.Add(keys[idx], slices.Clone(vals[idx]))
-					}
-					ops++
-				}
-				b.StopTimer()
-				b.ReportMetric(100.0*float64(hits)/float64(max(ops, 1)), "%hit")
-				runtime.KeepAlive(dst)
-			})
-
-			b.Run("frameCache", func(b *testing.B) {
-				c, err := newFrameCache(sc.cap)
-				require.NoError(b, err)
-				dst := make(libpf.Frames, 0, 16)
-				for i := range traceSize / 2 {
-					idx := trace[i]
-					dst = dst[:0]
-					if !c.AppendTo(&keys[idx], &dst) {
-						c.Add(&keys[idx], vals[idx])
-					}
-				}
-				var hits, ops uint64
-				runtime.GC()
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := range b.N {
-					idx := trace[(traceSize/2+i)&traceMask]
-					dst = dst[:0]
-					if c.AppendTo(&keys[idx], &dst) {
-						hits++
-					} else {
-						c.Add(&keys[idx], vals[idx])
-					}
-					ops++
-				}
-				b.StopTimer()
-				b.ReportMetric(100.0*float64(hits)/float64(max(ops, 1)), "%hit")
-				runtime.KeepAlive(dst)
-			})
-		})
-	}
-}
-
-func BenchmarkFrameCacheAddMiss(b *testing.B) {
-	keys, vals := benchGenKeysAndFrames(131072)
-	const mask = 131072 - 1
-
-	b.Run("freelru_64k", func(b *testing.B) {
-		c, err := lru.New[frameCacheKey, libpf.Frames](65536, baselineXXH3Hash)
-		require.NoError(b, err)
-		runtime.GC()
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := range b.N {
-			idx := i & mask
-			c.Add(keys[idx], slices.Clone(vals[idx]))
-		}
-	})
-
-	b.Run("frameCache_64k", func(b *testing.B) {
-		c, err := newFrameCache(65536)
-		require.NoError(b, err)
-		runtime.GC()
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := range b.N {
-			idx := i & mask
-			c.Add(&keys[idx], vals[idx])
-		}
-	})
-}
-
-func BenchmarkFrameCacheGCScan64k(b *testing.B) {
-	const capSize = 65536
-	const nKeys = 262144
-	_, baseVals := benchGenKeysAndFrames(capSize)
-	keys, _ := benchGenKeysAndFrames(nKeys)
-
-	runGCBench := func(b *testing.B, build func() any) {
-		b.Helper()
-		runtime.GC()
-		runtime.GC()
-		var before runtime.MemStats
-		runtime.ReadMemStats(&before)
-
-		obj := build()
-		runtime.GC()
-		runtime.GC()
-		var after runtime.MemStats
-		runtime.ReadMemStats(&after)
-
-		b.ResetTimer()
-		for range b.N {
-			runtime.GC()
-		}
-		b.StopTimer()
-		b.ReportMetric(float64(int64(after.HeapObjects)-int64(before.HeapObjects)), "+heap_objs")
-		b.ReportMetric(float64(int64(after.HeapAlloc)-int64(before.HeapAlloc))/(1024*1024), "+heap_MB")
-		runtime.KeepAlive(obj)
-	}
-
-	b.Run("freelru", func(b *testing.B) {
-		runGCBench(b, func() any {
-			c, err := lru.New[frameCacheKey, libpf.Frames](capSize, baselineXXH3Hash)
-			require.NoError(b, err)
-			for i := range nKeys {
-				c.Add(keys[i], slices.Clone(baseVals[i%capSize]))
-			}
-			return c
-		})
-	})
-
-	b.Run("frameCache", func(b *testing.B) {
-		runGCBench(b, func() any {
-			c, err := newFrameCache(capSize)
-			require.NoError(b, err)
-			for i := range nKeys {
-				c.Add(&keys[i], baseVals[i%capSize])
-			}
-			return c
-		})
-	})
-
-	runtime.KeepAlive(baseVals)
-	runtime.KeepAlive(keys)
 }

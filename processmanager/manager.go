@@ -45,7 +45,7 @@ const (
 	elfInfoCacheTTL = 6 * time.Hour
 
 	// DefaultFrameCacheSize is the default maximum size of the frame cache.
-	// At 43 B/entry in frameCache, 65536 entries use ~2.7 MiB for the set table.
+	// At 42 B/entry in frameCache, 65536 entries use ~2.6 MiB for the set table.
 	DefaultFrameCacheSize uint32 = 65536
 )
 
@@ -304,7 +304,7 @@ func (pm *ProcessManager) appendKernelFrames(addrs []uint64, dst *libpf.Frames) 
 		if resolved && cacheable {
 			cacheMiss++
 			rKey := kernelFrameCacheKey(address, resolution.Generation)
-			pm.frameCache.AddSingle(&rKey, frame)
+			pm.frameCache.Add(&rKey, libpf.Frames{frame})
 		}
 
 		*dst = append(*dst, frame)
