@@ -40,15 +40,22 @@ func (p *Pdata) Generate(tree samples.TraceEventsTree,
 
 	// Find oldest sample timestamp across all resources to handle buffered samples.
 	adjustedStartTime := collectionStartTime
+	var totalFrames int
 	for _, resourceToEvents := range tree {
 		for _, traceEvents := range resourceToEvents.Events {
 			for _, traceInfo := range traceEvents {
+				totalFrames += len(traceInfo.Frames)
 				for _, ts := range traceInfo.Timestamps {
 					sampleTime := time.Unix(0, int64(ts))
 					if sampleTime.Before(adjustedStartTime) {
 						adjustedStartTime = sampleTime
 					}
 				}
+			}
+		}
+		for _, traceEvents := range resourceToEvents.Snapshots {
+			for _, traceInfo := range traceEvents {
+				totalFrames += len(traceInfo.Frames)
 			}
 		}
 	}
@@ -65,6 +72,7 @@ func (p *Pdata) Generate(tree samples.TraceEventsTree,
 	stackSet := make(orderedset.OrderedSet[stackInfo], 64)
 	locationSet := make(orderedset.OrderedSet[locationInfo], 64)
 	linkSet := make(orderedset.OrderedSet[linkInfo], 64)
+	frameCache := newFrameLocCache(totalFrames)
 
 	// By specification, the first element should be empty.
 	stringSet.Add("")
@@ -99,7 +107,7 @@ func (p *Pdata) Generate(tree samples.TraceEventsTree,
 
 		for profileType, events := range toEvents.Events {
 			if err := p.appendProfiles(dic, attrMgr,
-				stringSet, funcSet, mappingSet, stackSet, locationSet, linkSet,
+				stringSet, funcSet, mappingSet, stackSet, locationSet, linkSet, frameCache,
 				sp, profileType, profileType.ReportValues, events,
 				collectionStartTime, collectionEndTime); err != nil {
 				return profiles, err
@@ -110,7 +118,7 @@ func (p *Pdata) Generate(tree samples.TraceEventsTree,
 		// they always carry values.
 		for profileType, events := range toEvents.Snapshots {
 			if err := p.appendProfiles(dic, attrMgr,
-				stringSet, funcSet, mappingSet, stackSet, locationSet, linkSet,
+				stringSet, funcSet, mappingSet, stackSet, locationSet, linkSet, frameCache,
 				sp, profileType, true, events,
 				collectionEndTime, collectionEndTime); err != nil {
 				return profiles, err
@@ -150,6 +158,7 @@ func (p *Pdata) appendProfiles(
 	stackSet orderedset.OrderedSet[stackInfo],
 	locationSet orderedset.OrderedSet[locationInfo],
 	linkSet orderedset.OrderedSet[linkInfo],
+	frameCache frameLocCache,
 	scopeProfiles pprofile.ScopeProfiles,
 	profileType *samples.TypeMetadata,
 	reportValues bool,
@@ -175,7 +184,7 @@ func (p *Pdata) appendProfiles(
 
 	prof := scopeProfiles.Profiles().AppendEmpty()
 	if err := p.setProfile(dic, attrMgr,
-		stringSet, funcSet, mappingSet, stackSet, locationSet, linkSet,
+		stringSet, funcSet, mappingSet, stackSet, locationSet, linkSet, frameCache,
 		profileType, reportValues, profileType.SampleTypes[0], 0, valueWidth,
 		events, order, prof, profileStart, profileEnd); err != nil {
 		return err
@@ -235,6 +244,7 @@ func (p *Pdata) setProfile(
 	stackSet orderedset.OrderedSet[stackInfo],
 	locationSet orderedset.OrderedSet[locationInfo],
 	linkSet orderedset.OrderedSet[linkInfo],
+	frameCache frameLocCache,
 	profileType *samples.TypeMetadata,
 	reportValues bool,
 	sampleType samples.SampleType,
@@ -252,6 +262,7 @@ func (p *Pdata) setProfile(
 
 	// labelKeys avoids rebuilding the attribute key for every sample.
 	labelKeys := make(map[libpf.String]attribute.Key)
+	var locationIndices []int32
 
 	for sampleKey := range order {
 		traceInfo := events[sampleKey]
@@ -277,9 +288,23 @@ func (p *Pdata) setProfile(
 			sample.SetLinkIndex(link)
 		}
 
-		locationIndices := make([]int32, 0, len(traceInfo.Frames))
+		frames := traceInfo.Frames
+		if cap(locationIndices) < len(frames) {
+			locationIndices = make([]int32, len(frames))
+		} else {
+			locationIndices = locationIndices[:len(frames)]
+		}
 		// Walk every frame of the trace.
-		for _, uniqueFrame := range traceInfo.Frames {
+		for i := range frames {
+			uniqueFrame := frames[i]
+			set := frameCache.slot(&frames[i])
+			if set != nil {
+				if idx, ok := set.lookup(uniqueFrame); ok {
+					locationIndices[i] = idx
+					continue
+				}
+			}
+
 			frame := uniqueFrame.Value()
 			locInfo := locationInfo{
 				address:   uint64(frame.AddressOrLineno),
@@ -342,7 +367,10 @@ func (p *Pdata) setProfile(
 						semconv.ErrorTypeKey, strconv.FormatUint(locInfo.address, 10))
 				}
 			}
-			locationIndices = append(locationIndices, idx)
+			if set != nil {
+				set.insert(uniqueFrame, idx)
+			}
+			locationIndices[i] = idx
 		} // End per-frame processing
 
 		stackIdx, exists := stackSet.AddWithCheck(stackInfo{
@@ -351,9 +379,7 @@ func (p *Pdata) setProfile(
 		if !exists {
 			// Add a new Stack to the dictionary
 			stack := dic.StackTable().AppendEmpty()
-			for _, locIdx := range locationIndices {
-				stack.LocationIndices().Append(locIdx)
-			}
+			stack.LocationIndices().Append(locationIndices...)
 		}
 		sample.SetStackIndex(stackIdx)
 
