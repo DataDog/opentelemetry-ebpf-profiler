@@ -10,6 +10,7 @@ import (
 
 	"github.com/zeebo/xxh3"
 
+	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/stringutil"
 )
 
@@ -118,12 +119,28 @@ type Frame struct {
 	Type FrameType
 }
 
+// FrameEntry pairs a Frame with its precomputed deterministic content hash.
+// Frame is 56 bytes, so adding an 8-byte uint64 keeps FrameEntry at 64 bytes
+// with zero extra heap allocation and no additional pointer words for the GC to scan.
+type FrameEntry struct {
+	Frame
+	contentHash uint64
+}
+
+// NewFrameEntry interns frame and precomputes its deterministic content hash.
+func NewFrameEntry(frame Frame) unique.Handle[FrameEntry] {
+	return unique.Make(FrameEntry{
+		Frame:       frame,
+		contentHash: frameContentHash(frame),
+	})
+}
+
 // Frames is a list of interned frames.
-type Frames []unique.Handle[Frame]
+type Frames []unique.Handle[FrameEntry]
 
 // Append interns and appends a frame to the slice of frames.
 func (frames *Frames) Append(frame *Frame) {
-	*frames = append(*frames, unique.Make(*frame))
+	*frames = append(*frames, NewFrameEntry(*frame))
 }
 
 // Trace represents a stack trace.
@@ -141,49 +158,88 @@ var customLabelHashSeed = maphash.MakeSeed()
 // frameHashLen is the size of the fixed-width per-frame record hashed by Hash.
 const frameHashLen = 53
 
+// frameContentHash returns a deterministic 64-bit hash of the frame's content
+// fields so the hash survives the frame being collected and re-interned.
+func frameContentHash(frame Frame) uint64 {
+	var fileID FileID
+	if frame.Mapping.Valid() {
+		if file := frame.Mapping.Value().File; file != (FrameMappingFile{}) {
+			fileID = file.Value().FileID
+		}
+	}
+	fn := frame.FunctionName.String()
+	src := frame.SourceFile.String()
+
+	var buf [256]byte
+	binary.LittleEndian.PutUint64(buf[0:], fileID.Hi())
+	binary.LittleEndian.PutUint64(buf[8:], fileID.Lo())
+	binary.LittleEndian.PutUint64(buf[16:], uint64(frame.AddressOrLineno))
+	binary.LittleEndian.PutUint64(buf[24:], uint64(frame.SourceLine))
+	binary.LittleEndian.PutUint64(buf[32:], uint64(frame.SourceColumn))
+	binary.LittleEndian.PutUint32(buf[40:], frame.FunctionOffset)
+	buf[44] = byte(frame.Type)
+	// Length prefixes keep string boundaries unambiguous, as both may contain NUL.
+	binary.LittleEndian.PutUint32(buf[45:], uint32(len(fn)))
+	binary.LittleEndian.PutUint32(buf[49:], uint32(len(src)))
+
+	if frameHashLen+len(fn)+len(src) <= len(buf) {
+		n := frameHashLen
+		n += copy(buf[n:], fn)
+		n += copy(buf[n:], src)
+		return xxh3.Hash(buf[:n])
+	}
+	return frameContentHashLong(buf[:frameHashLen], fn, src)
+}
+
+func frameContentHashLong(fixed []byte, fn, src string) uint64 {
+	h := xxh3.New()
+	_, _ = h.Write(fixed)
+	_, _ = h.WriteString(fn)
+	_, _ = h.WriteString(src)
+	return h.Sum64()
+}
+
 // Hash returns a cached hash of the frames and custom labels for internal use.
 // Mutations after the first call are not reflected.
 func (t *Trace) Hash() TraceHash {
 	if t.cachedHash != InvalidTraceHash {
 		return t.cachedHash
 	}
-	var buf [frameHashLen]byte
-	h := xxh3.New128()
-	for _, uniqueFrame := range t.Frames {
-		// Hash content, not the handle pointer, so the hash survives the
-		// frame being collected and re-interned.
-		frame := uniqueFrame.Value()
-		fileID := FileID{}
-		if frame.Mapping.Valid() {
-			fileID = frame.Mapping.Value().File.Value().FileID
-		}
-		binary.LittleEndian.PutUint64(buf[0:], fileID.Hi())
-		binary.LittleEndian.PutUint64(buf[8:], fileID.Lo())
-		binary.LittleEndian.PutUint64(buf[16:], uint64(frame.AddressOrLineno))
-		binary.LittleEndian.PutUint64(buf[24:], uint64(frame.SourceLine))
-		binary.LittleEndian.PutUint64(buf[32:], uint64(frame.SourceColumn))
-		binary.LittleEndian.PutUint32(buf[40:], frame.FunctionOffset)
-		buf[44] = byte(frame.Type)
-		functionName := frame.FunctionName.String()
-		sourceFile := frame.SourceFile.String()
-		// Length prefixes keep string boundaries unambiguous, as both may contain NUL.
-		binary.LittleEndian.PutUint32(buf[45:], uint32(len(functionName)))
-		binary.LittleEndian.PutUint32(buf[49:], uint32(len(sourceFile)))
-		_, _ = h.Write(buf[:])
-		_, _ = h.WriteString(functionName)
-		_, _ = h.WriteString(sourceFile)
+
+	frames := t.Frames
+	var stackHashes [64]uint64
+	var hashes []uint64
+	if len(frames) <= len(stackHashes) {
+		hashes = stackHashes[:len(frames)]
+	} else {
+		hashes = make([]uint64, len(frames))
 	}
+	for i, uniqueFrame := range frames {
+		fh := uniqueFrame.Value().contentHash
+		if fh == 0 {
+			fh = frameContentHash(uniqueFrame.Value().Frame)
+		}
+		hashes[i] = fh
+	}
+
+	u := xxh3.Hash128(pfunsafe.FromSlice(hashes))
 	if len(t.CustomLabels) > 0 {
 		var labelsHash uint64
 		// XOR makes label order irrelevant; map keys are unique.
 		for key, value := range t.CustomLabels {
 			labelsHash ^= maphash.Comparable(customLabelHashSeed, [2]String{key, value})
 		}
-		binary.LittleEndian.PutUint64(buf[:8], labelsHash)
-		_, _ = h.Write(buf[:8])
+		// 25-byte labeled record (25 % 8 == 1) cannot collide with any
+		// unlabeled frame-hash sequence length.
+		var lb [25]byte
+		binary.LittleEndian.PutUint64(lb[0:], u.Hi)
+		binary.LittleEndian.PutUint64(lb[8:], u.Lo)
+		binary.LittleEndian.PutUint64(lb[16:], labelsHash)
+		lb[24] = 1
+		u = xxh3.Hash128(lb[:])
 	}
-	// Avoid a heap allocation by reusing the stack-allocated buffer.
-	traceHash, _ := TraceHashFromBytes(h.Sum(buf[:0]))
+
+	traceHash := NewTraceHash(u.Hi, u.Lo)
 	t.cachedHash = traceHash
 	return traceHash
 }

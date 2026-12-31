@@ -10,8 +10,8 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 )
 
-func symbolizeBPFFrame(name string, offset uint) unique.Handle[libpf.Frame] {
-	return unique.Make(libpf.Frame{
+func symbolizeBPFFrame(name string, offset uint) unique.Handle[libpf.FrameEntry] {
+	return libpf.NewFrameEntry(libpf.Frame{
 		Type:            libpf.KernelFrame,
 		AddressOrLineno: libpf.AddressOrLineno(offset),
 		FunctionName:    libpf.Intern(name),
@@ -20,7 +20,7 @@ func symbolizeBPFFrame(name string, offset uint) unique.Handle[libpf.Frame] {
 
 func symbolizeKernelFrame(
 	address libpf.Address, resolution kallsyms.AddressResolution,
-) (unique.Handle[libpf.Frame], bool) {
+) (unique.Handle[libpf.FrameEntry], bool) {
 	if resolution.Source == kallsyms.SymbolSourceBPF {
 		return symbolizeBPFFrame(resolution.BPFName, resolution.BPFOffset), true
 	}
@@ -40,5 +40,5 @@ func symbolizeKernelFrame(
 		}
 	}
 
-	return unique.Make(frame), cacheable
+	return libpf.NewFrameEntry(frame), cacheable
 }

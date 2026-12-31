@@ -4,7 +4,12 @@
 package libpf
 
 import (
+	"encoding/binary"
+	"runtime"
+	"strings"
 	"testing"
+	"unique"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -108,4 +113,65 @@ func TestTraceHashStringBoundary(t *testing.T) {
 		return trace
 	}
 	assert.NotEqual(t, newTrace("a\x00b", "c").Hash(), newTrace("a", "b\x00c").Hash())
+}
+
+func TestFrameEntryAndPrecomputedHash(t *testing.T) {
+	assert.Equal(t, uintptr(64), unsafe.Sizeof(FrameEntry{}))
+
+	f := Frame{
+		Type:            PythonFrame,
+		FunctionName:    Intern("worker.run"),
+		SourceFile:      Intern("/app/worker.py"),
+		SourceLine:      42,
+		AddressOrLineno: 100,
+		Mapping: NewFrameMapping(FrameMappingData{
+			File:  NewFrameMappingFile(FrameMappingFileData{FileID: NewFileID(1, 2)}),
+			Start: 0x1000,
+			End:   0x2000,
+		}),
+	}
+	h := NewFrameEntry(f)
+	assert.Equal(t, f, h.Value().Frame)
+
+	// Unprecomputed FrameEntry (via direct unique.Make) falls back to the same hash.
+	raw := unique.Make(FrameEntry{Frame: f})
+	assert.Equal(t, (&Trace{Frames: Frames{h}}).Hash(), (&Trace{Frames: Frames{raw}}).Hash())
+
+	// Fast path and streaming fallback (>256B strings) must agree and distinguish inputs.
+	var fixed [frameHashLen]byte
+	fixed[44] = byte(PythonFrame)
+	binary.LittleEndian.PutUint32(fixed[45:], uint32(len("ab")))
+	binary.LittleEndian.PutUint32(fixed[49:], uint32(len("c")))
+	shortFrame := Frame{Type: PythonFrame, FunctionName: Intern("ab"), SourceFile: Intern("c")}
+	assert.Equal(t, frameContentHash(shortFrame), frameContentHashLong(fixed[:], "ab", "c"))
+
+	longFn := strings.Repeat("a", 200)
+	longSrc := strings.Repeat("b", 200)
+	tLong1 := &Trace{Frames: Frames{NewFrameEntry(Frame{Type: PythonFrame, FunctionName: Intern(longFn), SourceFile: Intern(longSrc)})}}
+	tLong2 := &Trace{Frames: Frames{NewFrameEntry(Frame{Type: PythonFrame, FunctionName: Intern(longFn + "x"), SourceFile: Intern(longSrc)})}}
+	assert.NotEqual(t, tLong1.Hash(), tLong2.Hash())
+
+	// Deep stacks (>64 frames heap fallback) hash deterministically.
+	deep1, deep2 := &Trace{}, &Trace{}
+	for i := range uint64(80) {
+		fr := Frame{Type: NativeFrame, AddressOrLineno: AddressOrLineno(i)}
+		deep1.Frames.Append(&fr)
+		deep2.Frames.Append(&fr)
+	}
+	assert.Equal(t, deep1.Hash(), deep2.Hash())
+
+	// Content-based hash survives GC and re-interning.
+	makeEphemeral := func() TraceHash {
+		tr := &Trace{}
+		tr.Frames.Append(&Frame{
+			Type:         PythonFrame,
+			FunctionName: Intern("ephemeral_gc_fn"),
+			SourceFile:   Intern("/tmp/ephemeral.py"),
+		})
+		return tr.Hash()
+	}
+	h1 := makeEphemeral()
+	runtime.GC()
+	runtime.GC()
+	assert.Equal(t, h1, makeEphemeral())
 }

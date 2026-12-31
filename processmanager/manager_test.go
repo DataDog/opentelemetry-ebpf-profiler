@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"unique"
 	"unsafe"
 
 	lru "github.com/elastic/go-freelru"
@@ -129,7 +128,7 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 	require.NoError(t, err)
 
 	const address = libpf.Address(0x1234)
-	cachedFrame := unique.Make(libpf.Frame{
+	cachedFrame := libpf.NewFrameEntry(libpf.Frame{
 		Type:            libpf.KernelFrame,
 		AddressOrLineno: 12,
 		FunctionName:    libpf.Intern("cached"),
@@ -166,7 +165,7 @@ func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
 
 	const address = libpf.Address(0x1234)
 	const staleGeneration = kallsyms.Generation(2)
-	cachedFrame := unique.Make(libpf.Frame{
+	cachedFrame := libpf.NewFrameEntry(libpf.Frame{
 		Type:            libpf.KernelFrame,
 		AddressOrLineno: 0,
 		FunctionName:    libpf.Intern("cached"),
