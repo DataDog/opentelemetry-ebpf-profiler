@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"time"
 
 	lru "github.com/elastic/go-freelru"
-	"github.com/zeebo/xxh3"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 
@@ -24,7 +22,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/interpreter/threadcontext"
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
-	"go.opentelemetry.io/ebpf-profiler/libpf/pfunsafe"
 	"go.opentelemetry.io/ebpf-profiler/lpm"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind"
@@ -47,8 +44,9 @@ const (
 	// TTL of entries in the LRU cache holding the executables' ELF information.
 	elfInfoCacheTTL = 6 * time.Hour
 
-	// DefaultFrameCacheSize is the default maximum size of the LRU cache for frames.
-	DefaultFrameCacheSize uint32 = 16384
+	// DefaultFrameCacheSize is the default maximum size of the frame cache.
+	// At 43 B/entry in frameCache, 65536 entries use ~2.7 MiB for the set table.
+	DefaultFrameCacheSize uint32 = 65536
 )
 
 // dummyPrefix is the LPM prefix installed to indicate the process is known
@@ -103,7 +101,7 @@ func New(cfg Config) (*ProcessManager, error) {
 	}
 	elfInfoCache.SetLifetime(elfInfoCacheTTL)
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](cfg.FrameCacheSize, hashFrameCacheKey)
+	frameCache, err := newFrameCache(cfg.FrameCacheSize)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create frameCache: %v", err)
 	}
@@ -290,14 +288,14 @@ func (pm *ProcessManager) appendKernelFrames(addrs []uint64, dst *libpf.Frames) 
 		// Kernel/module symbols are the common case. BPF JIT addresses do not
 		// overlap module ranges, so cache probe order does not change
 		// ResolveAddress precedence.
-		if cached, ok := pm.frameCache.Get(kernelFrameCacheKey(address, snapshot.KernelGeneration())); ok {
+		kKey := kernelFrameCacheKey(address, snapshot.KernelGeneration())
+		if pm.frameCache.AppendTo(&kKey, dst) {
 			cacheHit++
-			*dst = append(*dst, cached...)
 			continue
 		}
-		if cached, ok := pm.frameCache.Get(kernelFrameCacheKey(address, snapshot.BPFGeneration())); ok {
+		bKey := kernelFrameCacheKey(address, snapshot.BPFGeneration())
+		if pm.frameCache.AppendTo(&bKey, dst) {
 			cacheHit++
-			*dst = append(*dst, cached...)
 			continue
 		}
 
@@ -305,7 +303,8 @@ func (pm *ProcessManager) appendKernelFrames(addrs []uint64, dst *libpf.Frames) 
 		frame, cacheable := symbolizeKernelFrame(address, resolution)
 		if resolved && cacheable {
 			cacheMiss++
-			pm.frameCache.Add(kernelFrameCacheKey(address, resolution.Generation), libpf.Frames{frame})
+			rKey := kernelFrameCacheKey(address, resolution.Generation)
+			pm.frameCache.AddSingle(&rKey, frame)
 		}
 
 		*dst = append(*dst, frame)
@@ -367,10 +366,6 @@ func (pm *ProcessManager) convertFrame(pid libpf.PID, ef libpf.EbpfFrame, dst *l
 		dst.Append(&libpf.Frame{Type: ef.Type()})
 	}
 	return false
-}
-
-func hashFrameCacheKey(fk frameCacheKey) uint32 {
-	return uint32(xxh3.Hash(pfunsafe.FromPointer(&fk)))
 }
 
 // HandleTrace is the drop point for a raw trace_events ring buffer record:
@@ -528,15 +523,14 @@ func (pm *ProcessManager) handleDecodedTrace(e *traceEvent,
 			key.pid = pid
 		}
 		copy(key.data[:], frame)
-		if cached, ok := pm.frameCache.Get(key); ok {
+		if pm.frameCache.AppendTo(&key, &trace.Frames) {
 			// Fast path
 			cacheHit++
-			trace.Frames = append(trace.Frames, cached...)
 		} else {
 			// Slow path: convert trace.
 			if pm.convertFrame(pid, frame, &trace.Frames) {
 				cacheMiss++
-				pm.frameCache.Add(key, slices.Clone(trace.Frames[oldLen:len(trace.Frames)]))
+				pm.frameCache.Add(&key, trace.Frames[oldLen:])
 			}
 		}
 	}

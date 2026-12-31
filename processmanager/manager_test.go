@@ -11,7 +11,6 @@ import (
 	"unique"
 	"unsafe"
 
-	lru "github.com/elastic/go-freelru"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -70,8 +69,10 @@ func TestNewConfiguresFrameCacheSize(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(pm.Close)
 
-	pm.frameCache.Add(frameCacheKey{data: [3]uint64{1}}, libpf.Frames{})
-	pm.frameCache.Add(frameCacheKey{data: [3]uint64{2}}, libpf.Frames{})
+	k1 := frameCacheKey{data: [3]uint64{1}}
+	k2 := frameCacheKey{data: [3]uint64{2}}
+	pm.frameCache.Add(&k1, libpf.Frames{})
+	pm.frameCache.Add(&k2, libpf.Frames{})
 	require.Equal(t, 1, pm.frameCache.Len())
 }
 
@@ -125,7 +126,7 @@ func TestNewSeparatesCapturedAndReportedEnvVars(t *testing.T) {
 }
 
 func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	frameCache, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	const address = libpf.Address(0x1234)
@@ -134,7 +135,8 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 		AddressOrLineno: 12,
 		FunctionName:    libpf.Intern("cached"),
 	})
-	frameCache.Add(kernelFrameCacheKey(address, kallsyms.Generation(0)), libpf.Frames{cachedFrame})
+	k := kernelFrameCacheKey(address, kallsyms.Generation(0))
+	frameCache.AddSingle(&k, cachedFrame)
 
 	capture := &traceCapture{}
 	pm := &ProcessManager{
@@ -161,7 +163,7 @@ func TestKernelFramesUseSharedFrameCacheHit(t *testing.T) {
 }
 
 func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	frameCache, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	const address = libpf.Address(0x1234)
@@ -171,7 +173,8 @@ func TestKernelFrameCacheIgnoresInvalidEntries(t *testing.T) {
 		AddressOrLineno: 0,
 		FunctionName:    libpf.Intern("cached"),
 	})
-	frameCache.Add(kernelFrameCacheKey(address, staleGeneration), libpf.Frames{cachedFrame})
+	k := kernelFrameCacheKey(address, staleGeneration)
+	frameCache.AddSingle(&k, cachedFrame)
 
 	capture := &traceCapture{}
 	pm := &ProcessManager{
@@ -233,7 +236,7 @@ func TestFrameCacheCrossProcessPollution(t *testing.T) {
 
 	goODID := util.OnDiskFileIdentifier{DeviceID: 1, InodeNum: 1}
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	frameCache, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	goMappings := []Mapping{
@@ -330,7 +333,7 @@ func TestFrameCacheSharesNativeFallbackFramesAcrossProcesses(t *testing.T) {
 		[]byte{0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE})
 	require.NoError(t, err)
 
-	frameCache, err := lru.New[frameCacheKey, libpf.Frames](1024, hashFrameCacheKey)
+	frameCache, err := newFrameCache(1024)
 	require.NoError(t, err)
 
 	mappings := []Mapping{
