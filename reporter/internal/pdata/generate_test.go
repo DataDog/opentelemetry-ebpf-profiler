@@ -1583,3 +1583,201 @@ func TestGenerate_SampleAttributes(t *testing.T) {
 		})
 	}
 }
+
+// TestGenerate_FrameToLocationCache verifies that caching resolved location
+// indices by unique.Handle[libpf.Frame] preserves exact OTLP deduplication
+// semantics across edge cases:
+//   - distinct Frame handles sharing the same locationInfo (differing only in
+//     FunctionOffset, or native frames differing only in SourceLine/SourceColumn)
+//   - a zero Frame resolving to location index 0
+//   - repeated error frames
+//   - identical Frame handles reused across samples, profile types, snapshots, and resources
+func TestGenerate_FrameToLocationCache(t *testing.T) {
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID:   libpf.NewFileID(21, 22),
+			FileName: libpf.Intern("/app/bin/worker"),
+		}),
+		Start: 0x400000,
+		End:   0x500000,
+	})
+
+	// Two distinct handles differing only in FunctionOffset (not part of locationInfo).
+	interpOffsetA := libpf.Frame{
+		Type:            libpf.PythonFrame,
+		AddressOrLineno: 0x100,
+		FunctionName:    libpf.Intern("handle_req"),
+		SourceFile:      libpf.Intern("/app/server.py"),
+		SourceLine:      42,
+		SourceColumn:    8,
+		FunctionOffset:  1,
+		Mapping:         mapping,
+	}
+	interpOffsetB := interpOffsetA
+	interpOffsetB.FunctionOffset = 9
+
+	// Two distinct native handles without FunctionName/SourceFile differing only
+	// in SourceLine/SourceColumn (ignored when hasLine is false).
+	nativeLineA := libpf.Frame{
+		Type:            libpf.NativeFrame,
+		AddressOrLineno: 0x401234,
+		SourceLine:      10,
+		SourceColumn:    2,
+		Mapping:         mapping,
+	}
+	nativeLineB := nativeLineA
+	nativeLineB.SourceLine = 99
+	nativeLineB.SourceColumn = 55
+
+	// Zero frame resolves to locationInfo{} (pre-populated at LocationTable[0]).
+	zeroFrame := libpf.Frame{}
+
+	// Error frame repeated across samples.
+	errFrame := libpf.Frame{
+		Type:            libpf.DotnetFrame.Error(),
+		AddressOrLineno: 6002,
+	}
+
+	var stackFrames libpf.Frames
+	stackFrames.Append(&interpOffsetA)
+	stackFrames.Append(&interpOffsetB)
+	stackFrames.Append(&interpOffsetA) // repeat A (cache hit)
+	stackFrames.Append(&interpOffsetB) // repeat B (cache hit)
+	stackFrames.Append(&nativeLineA)
+	stackFrames.Append(&nativeLineB)
+	stackFrames.Append(&nativeLineA) // repeat native A (cache hit)
+	stackFrames.Append(&zeroFrame)
+	stackFrames.Append(&zeroFrame) // repeat zero frame (cache hit with idx 0)
+	stackFrames.Append(&errFrame)
+	stackFrames.Append(&errFrame) // repeat error frame (cache hit)
+
+	require.NotEqual(t, stackFrames[0], stackFrames[1],
+		"frames differing in FunctionOffset must have distinct unique handles")
+	require.NotEqual(t, stackFrames[4], stackFrames[5],
+		"native frames differing in SourceLine must have distinct unique handles")
+
+	snapshotType := &samples.TypeMetadata{
+		SampleTypes:       []samples.SampleType{{Type: "inuse_space", Unit: "bytes"}},
+		OmitThreadContext: true,
+	}
+	ts := []uint64{uint64(testCollectionStart.UnixNano())}
+	tree := samples.TraceEventsTree{
+		{PID: 1, ExecutablePath: libpf.Intern("/app/bin/worker")}: {
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeSampling: {
+					{Hash: libpf.NewTraceHash(1, 1), TID: 1}: {
+						Frames:     stackFrames,
+						Timestamps: ts,
+					},
+				},
+				profileTypeOffCPU: {
+					{Hash: libpf.NewTraceHash(1, 2), TID: 1}: {
+						Frames:     stackFrames,
+						Timestamps: ts,
+						Values:     []int64{500},
+					},
+				},
+			},
+			Snapshots: map[*samples.TypeMetadata]samples.SampleToEvents{
+				snapshotType: {
+					{Hash: libpf.NewTraceHash(1, 3)}: {
+						Frames: stackFrames,
+						Values: []int64{4096},
+					},
+				},
+			},
+		},
+		{PID: 2, ExecutablePath: libpf.Intern("/app/bin/worker")}: {
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileTypeSampling: {
+					{Hash: libpf.NewTraceHash(2, 1), TID: 2}: {
+						Frames:     stackFrames,
+						Timestamps: ts,
+					},
+				},
+			},
+		},
+	}
+
+	profiles, err := testGenerate(d, tree, "agent", "v1")
+	require.NoError(t, err)
+
+	dic := profiles.Dictionary()
+	// LocationTable must contain only 4 entries:
+	// [0] empty (also matched by zeroFrame),
+	// [1] interpOffsetA/B,
+	// [2] nativeLineA/B,
+	// [3] errFrame.
+	require.Equal(t, 4, dic.LocationTable().Len())
+	// All samples across resources, profile types, and snapshots share one stack.
+	require.Equal(t, 2, dic.StackTable().Len())
+
+	locIndices := dic.StackTable().At(1).LocationIndices().AsRaw()
+	require.Len(t, locIndices, len(stackFrames))
+	assert.Equal(t, locIndices[0], locIndices[1], "FunctionOffset-only diff must deduplicate")
+	assert.Equal(t, locIndices[0], locIndices[2], "repeated interp A must match")
+	assert.Equal(t, locIndices[0], locIndices[3], "repeated interp B must match")
+	assert.Equal(t, locIndices[4], locIndices[5], "ignored SourceLine/Column diff must deduplicate")
+	assert.Equal(t, locIndices[4], locIndices[6], "repeated native A must match")
+	assert.Equal(t, int32(0), locIndices[7], "zero frame must resolve to index 0")
+	assert.Equal(t, int32(0), locIndices[8], "repeated zero frame must resolve to index 0")
+	assert.Equal(t, locIndices[9], locIndices[10], "repeated error frame must match")
+	assert.NotEqual(t, locIndices[0], locIndices[4])
+	assert.NotEqual(t, locIndices[4], locIndices[9])
+
+	checkConformance(t, profiles)
+}
+
+func TestFrameLocCache_SizingAnd2WayEviction(t *testing.T) {
+	for _, tc := range []struct {
+		totalFrames int
+		wantSets    int
+	}{
+		{0, 0},
+		{1, 0},
+		{2, 2},
+		{3, 2},
+		{4, 2},
+		{5, 4},
+		{64, 32},
+		{4095, 2048},
+		{1_000_000, maxFrameCacheSets},
+	} {
+		c := newFrameLocCache(tc.totalFrames)
+		assert.Len(t, c.sets, tc.wantSets, "totalFrames=%d", tc.totalFrames)
+	}
+
+	var set frameCacheSet
+	var frames libpf.Frames
+	frames.Append(&libpf.Frame{}) // zero frame -> index 0
+	frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x10})
+	frames.Append(&libpf.Frame{Type: libpf.NativeFrame, AddressOrLineno: 0x20})
+
+	_, ok := set.lookup(frames[0])
+	assert.False(t, ok)
+
+	set.insert(frames[0], 0)
+	idx, ok := set.lookup(frames[0])
+	require.True(t, ok)
+	assert.Equal(t, int32(0), idx)
+
+	set.insert(frames[1], 7)
+	idx, ok = set.lookup(frames[0])
+	require.True(t, ok)
+	assert.Equal(t, int32(0), idx)
+	assert.Equal(t, frames[0], set[0].frame)
+	assert.Equal(t, frames[1], set[1].frame)
+
+	set.insert(frames[2], 9)
+	_, ok = set.lookup(frames[1])
+	assert.False(t, ok)
+	idx, ok = set.lookup(frames[0])
+	require.True(t, ok)
+	assert.Equal(t, int32(0), idx)
+	idx, ok = set.lookup(frames[2])
+	require.True(t, ok)
+	assert.Equal(t, int32(9), idx)
+}
