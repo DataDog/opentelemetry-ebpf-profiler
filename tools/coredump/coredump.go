@@ -103,7 +103,7 @@ func (t *traceReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.Trace
 	t.frames = nil
 	frames := make([]string, 0, len(trace.Frames))
 	for _, f := range trace.Frames {
-		frame := f.Value()
+		frame := f.Value().Frame
 		frameText, err := formatFrame(&frame)
 		if err != nil {
 			return err
